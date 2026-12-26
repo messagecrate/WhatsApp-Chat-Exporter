@@ -161,6 +161,93 @@ class TestIosReactions:
         assert "1 receipt records could not be decoded" in caplog.text
 
 
+def ios_album_db(rows, blobs):
+    """One group chat. `rows` are (pk, type, sort, from_me, group_member); message pk has ZRECEIPTINFO blobs[pk]."""
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY, ZCONTACTJID VARCHAR)")
+    db.execute("CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY, ZCHATSESSION INTEGER, ZMESSAGEINFO INTEGER,"
+               " ZMESSAGETYPE INTEGER, ZSORT FLOAT, ZISFROMME INTEGER, ZGROUPMEMBER INTEGER)")
+    db.execute("CREATE TABLE ZWAMESSAGEINFO (Z_PK INTEGER PRIMARY KEY, ZMESSAGE INTEGER, ZRECEIPTINFO BLOB)")
+    db.execute("INSERT INTO ZWACHATSESSION VALUES (1, ?)", (GROUP,))
+    for pk, message_type, sort, from_me, group_member in rows:
+        db.execute("INSERT INTO ZWAMESSAGE VALUES (?, 1, ?, ?, ?, ?, ?)",
+                   (pk, pk if pk in blobs else None, message_type, sort, from_me, group_member))
+        if pk in blobs:
+            db.execute("INSERT INTO ZWAMESSAGEINFO VALUES (?, ?, ?)", (pk, pk, blobs[pk]))
+    return db
+
+
+def ios_album_reactions(rows, blobs, exported=None):
+    """Run the iPhone reaction pass over `rows`; type 66 rows are not exported, as in the message pass."""
+    data = ChatCollection()
+    chat = data.add_chat(GROUP, ChatStore(Device.IOS))
+    exported = exported if exported is not None else [row[0] for row in rows if row[1] != 66]
+    for pk in exported:
+        chat.add_message(pk, new_message())
+    ios_handler._add_reactions(ios_album_db(rows, blobs), data, IdentityResolver())
+    return {pk: chat.get_message(pk).reaction_details for pk in exported}
+
+
+ALBUM, IMAGE, VIDEO, TEXT = 66, 1, 2, 0
+ADA = 7  # A ZWAGROUPMEMBER row
+
+
+class TestIosAlbumReactions:
+    """A reaction to an album is stored on the album's own row, which is not exported."""
+
+    def test_an_album_reaction_goes_to_the_first_photo(self):
+        # The album's row is written after its photos here: the order is ZSORT's, not Z_PK's.
+        rows = [(1, IMAGE, 11.0, 0, ADA), (2, IMAGE, 12.0, 0, ADA), (3, ALBUM, 10.0, 0, ADA)]
+        details = ios_album_reactions(rows, {3: receipt_info(other_reaction(PHONE, THUMBS_UP))})
+        assert details == {1: [entry(THUMBS_UP, jid=PHONE)], 2: []}
+
+    def test_a_video_can_be_first(self):
+        rows = [(1, ALBUM, 10.0, 1, None), (2, VIDEO, 11.0, 1, None), (3, IMAGE, 12.0, 1, None)]
+        details = ios_album_reactions(rows, {1: receipt_info(own_reaction(HEART))})
+        assert details == {2: [entry(HEART, from_me=True)], 3: []}
+
+    def test_the_first_photos_own_reactions_come_first(self):
+        rows = [(1, ALBUM, 10.0, 0, ADA), (2, IMAGE, 11.0, 0, ADA)]
+        blobs = {1: receipt_info(other_reaction(PHONE, THUMBS_UP)), 2: receipt_info(own_reaction(HEART))}
+        assert ios_album_reactions(rows, blobs) == {2: [entry(HEART, from_me=True), entry(THUMBS_UP, jid=PHONE)]}
+
+    def test_a_type_66_row_with_no_media_after_it_is_not_an_album(self):
+        rows = [(1, IMAGE, 9.0, 0, ADA), (2, ALBUM, 10.0, 0, ADA), (3, TEXT, 11.0, 0, ADA)]
+        details = ios_album_reactions(rows, {2: receipt_info(other_reaction(PHONE, THUMBS_UP))})
+        assert details == {1: [], 3: []}
+
+    def test_media_from_another_sender_is_not_the_albums(self):
+        rows = [(1, ALBUM, 10.0, 0, ADA), (2, IMAGE, 11.0, 0, ADA + 1)]
+        details = ios_album_reactions(rows, {1: receipt_info(other_reaction(PHONE, THUMBS_UP))})
+        assert details == {2: []}
+
+    def test_the_owners_media_is_not_another_persons_album(self):
+        rows = [(1, ALBUM, 10.0, 0, None), (2, IMAGE, 11.0, 1, None)]
+        details = ios_album_reactions(rows, {1: receipt_info(other_reaction(PHONE, THUMBS_UP))})
+        assert details == {2: []}
+
+    def test_a_first_photo_that_is_not_exported_takes_nothing(self):
+        rows = [(1, ALBUM, 10.0, 0, ADA), (2, IMAGE, 11.0, 0, ADA), (3, IMAGE, 12.0, 0, ADA)]
+        details = ios_album_reactions(rows, {1: receipt_info(other_reaction(PHONE, THUMBS_UP))}, exported=[3])
+        assert details == {3: []}
+
+    def test_an_unreadable_album_record_leaves_the_first_photo_as_it_is(self, caplog):
+        rows = [(1, ALBUM, 10.0, 0, ADA), (2, IMAGE, 11.0, 0, ADA)]
+        with caplog.at_level(logging.INFO):
+            details = ios_album_reactions(rows, {1: b"\xff\xff\xff", 2: receipt_info(own_reaction(HEART))})
+        assert details == {2: [entry(HEART, from_me=True)]}
+        assert "1 receipt records could not be decoded" in caplog.text
+
+    def test_a_first_photo_whose_own_record_is_unreadable_stays_not_known(self):
+        rows = [(1, ALBUM, 10.0, 0, ADA), (2, IMAGE, 11.0, 0, ADA)]
+        blobs = {1: receipt_info(other_reaction(PHONE, THUMBS_UP)), 2: b"\xff\xff\xff"}
+        assert ios_album_reactions(rows, blobs) == {2: None}
+
+    def test_a_backup_without_the_sort_column_reads_reactions_as_before(self):
+        [message] = ios_reactions(receipt_info(other_reaction(PHONE, THUMBS_UP)))
+        assert message.reaction_details == [entry(THUMBS_UP, jid=PHONE)]
+
+
 class TestReceiptInfoDecoding:
     def test_garbage_cannot_be_read(self):
         assert reactions_from_receipt_info(b"\xff\xff\xff") is None

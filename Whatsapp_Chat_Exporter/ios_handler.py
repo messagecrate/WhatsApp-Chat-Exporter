@@ -335,8 +335,52 @@ def reactions_from_receipt_info(blob):
     return reactions
 
 
+def _album_first_media(db):
+    """Map each album's row to the row of the album's first photo or video.
+
+    Photos and videos sent together are one album. Each is a message of its
+    own, and one more row, of type 66, stands for the album as a whole: it has
+    no text and no file, and a reaction to the album is stored on it. That row
+    is not exported (the original skips type 66 as a poll vote update), so its
+    reactions go to the album's first photo or video instead.
+
+    The backup holds no link from the album's row to its media. The media are
+    the rows that follow it in the chat's ZSORT order, from the same sender. A
+    type 66 row with no photo or video (type 1 or 2) from the same sender next
+    after it is not taken for an album, and nothing is mapped for it.
+
+    Returns {album Z_PK: first media Z_PK}, empty when the backup cannot
+    answer, as one without ZSORT cannot.
+    """
+    try:
+        rows = db.execute("""
+            SELECT album.Z_PK, first.Z_PK
+            FROM ZWAMESSAGE AS album
+                INNER JOIN ZWAMESSAGE AS first
+                    ON first.Z_PK = (
+                        SELECT following.Z_PK
+                        FROM ZWAMESSAGE AS following
+                        WHERE following.ZCHATSESSION = album.ZCHATSESSION
+                            AND following.ZSORT > album.ZSORT
+                        ORDER BY following.ZSORT ASC
+                        LIMIT 1
+                    )
+            WHERE album.ZMESSAGETYPE = 66
+                AND first.ZMESSAGETYPE IN (1, 2)
+                AND first.ZISFROMME = album.ZISFROMME
+                AND first.ZGROUPMEMBER IS album.ZGROUPMEMBER
+        """).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {album_pk: first_pk for album_pk, first_pk in rows}
+
+
 def _add_reactions(db, data, identity_resolver):
-    """Set `reaction_details` on every exported message whose receipt info holds a reaction."""
+    """Set `reaction_details` on every exported message whose receipt info holds a reaction.
+
+    A reaction to an album is put on the album's first photo or video, after
+    that message's own reactions (see `_album_first_media`).
+    """
     try:
         rows = db.execute("""
             SELECT ZWACHATSESSION.ZCONTACTJID,
@@ -353,21 +397,37 @@ def _add_reactions(db, data, identity_resolver):
         logging.info(f"Reactions could not be read ({e}); reaction_details is left null.")
         return
     start_reaction_details(data)
+    album_first_media = _album_first_media(db)
+    album_reactions = []  # (the first media message, the album's reactions), added after its own
     unreadable = 0
     for chat_jid, message_pk, receipt_info in rows:
         chat = data.get_chat(chat_jid)
-        message = chat.get_message(message_pk) if chat is not None else None
+        if chat is None:
+            continue
+        message = chat.get_message(message_pk)
+        is_album = message is None and message_pk in album_first_media
+        if is_album:
+            message = chat.get_message(album_first_media[message_pk])
         if message is None:
             continue
         reactions = reactions_from_receipt_info(receipt_info)
         if reactions is None:
             unreadable += 1
-            message.reaction_details = None  # Not known: the record could not be read
+            if not is_album:
+                message.reaction_details = None  # Not known: the record could not be read
             continue
-        message.reaction_details = [
+        entries = [
             reaction_entry(r.emoji, r.from_me, identity_resolver.resolve(r.jid), r.timestamp_ms)
             for r in reactions
         ]
+        if is_album:
+            album_reactions.append((message, entries))
+        else:
+            message.reaction_details = entries
+    for message, entries in album_reactions:
+        # A message whose own record could not be read stays not known.
+        if message.reaction_details is not None:
+            message.reaction_details.extend(entries)
     if unreadable:
         logging.info(f"{unreadable} receipt records could not be decoded; reaction_details is left null on their messages.")
 
