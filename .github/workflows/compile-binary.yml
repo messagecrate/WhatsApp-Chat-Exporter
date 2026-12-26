@@ -31,9 +31,6 @@ jobs:
           - os: macos-latest
             filename: wtsexporter_macos_arm64
             artifact: binary-macos-arm64
-          - os: macos-15-intel
-            filename: wtsexporter_macos_x64
-            artifact: binary-macos-x64
 
     runs-on: ${{ matrix.os }}
     steps:
