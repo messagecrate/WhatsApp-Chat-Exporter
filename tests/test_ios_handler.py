@@ -1,7 +1,227 @@
+import base64
+import sqlite3
 import pytest
-
-from Whatsapp_Chat_Exporter.data_model import Message
+import unittest
+from Whatsapp_Chat_Exporter.utility import Device, normalize_phone_label
+from Whatsapp_Chat_Exporter import ios_handler
+from Whatsapp_Chat_Exporter.data_model import ChatCollection, ChatStore
+from Whatsapp_Chat_Exporter.data_model import Message, Timing
 from Whatsapp_Chat_Exporter.ios_handler import process_message_data
+
+
+def encoded_info(fields):
+    return base64.b64encode(fields).decode()
+
+
+def test_is_edited_detects_field_seven():
+    edited = encoded_info(b"\x08\x01\x3a\x03abc")
+    assert ios_handler._is_edited(0, edited) is True
+
+
+def test_is_edited_without_field_seven():
+    assert ios_handler._is_edited(0, encoded_info(b"\x08\x01\x48\x01")) is False
+
+
+@pytest.mark.parametrize("message_type,info", [
+    (0, None),
+    (0, ""),
+    (0, "not base64!"),
+    (1, encoded_info(b"\x3a\x03abc")),
+])
+def test_is_edited_ignores_other_values(message_type, info):
+    assert ios_handler._is_edited(message_type, info) is False
+
+
+@pytest.mark.parametrize("sent_date, expected", [
+    (None, None),
+    (0, None),
+    (-ios_handler.APPLE_TIME, None),
+    (-ios_handler.APPLE_TIME - 60, None),
+    (784111000.5, ios_handler.APPLE_TIME + 784111000.5),
+])
+def test_received_timestamp_skips_missing_and_placeholder_dates(sent_date, expected):
+    assert ios_handler._received_timestamp(sent_date) == expected
+
+
+def test_message_accepts_received_timestamp_from_placeholder_sent_date():
+    # A ZSENTDATE of -APPLE_TIME is 0 in Unix time, which Timing.format_timestamp rejects.
+    message = Message(
+        from_me=1,
+        timestamp=ios_handler.APPLE_TIME + 784111000,
+        time=ios_handler.APPLE_TIME + 784111000,
+        key_id="ABC",
+        timezone_offset=Timing(0),
+        message_type=0,
+        received_timestamp=ios_handler._received_timestamp(-ios_handler.APPLE_TIME),
+    )
+    assert message.received_timestamp is None
+
+
+@pytest.mark.parametrize("message_date, expected", [
+    (None, 0),
+    # #19's real value: APPLE_TIME + ZMESSAGEDATE is still about -2064145.
+    (-980367545.6843619, 0),
+    (-ios_handler.APPLE_TIME, 0),
+    (-ios_handler.APPLE_TIME - 60, 0),
+    # 0 is the Apple epoch itself, a valid date, and stays untouched.
+    (0, ios_handler.APPLE_TIME),
+    (784111000.5, ios_handler.APPLE_TIME + 784111000.5),
+])
+def test_message_timestamp_clamps_placeholder_dates(message_date, expected):
+    assert ios_handler._message_timestamp(message_date) == expected
+
+
+def test_message_renders_a_placeholder_date_without_crashing():
+    # A clamped placeholder row stays in the export and renders as the Unix epoch.
+    message = Message(
+        from_me=0,
+        timestamp=ios_handler._message_timestamp(-980367545.6843619),
+        time=ios_handler._message_timestamp(-980367545.6843619),
+        key_id="ABC",
+        timezone_offset=Timing(0),
+        message_type=0,
+    )
+    assert message.timestamp == 0
+    assert message.time == "00:00"
+
+
+def make_call_row(zdate, call_id="CALL1"):
+    return {
+        "ZCALLIDSTRING": call_id,
+        "ZGROUPCALLCREATORUSERJIDSTRING": "331@s.whatsapp.net",
+        "ZGROUPJIDSTRING": None,
+        "ZDATE": zdate,
+        "ZOUTCOME": 0,
+        "bytes_transferred": 1024,
+        "ZDURATION": 60,
+        "ZVIDEO": 0,
+        "ZMISSED": 0,
+        "ZINCOMING": 1,
+    }
+
+
+@pytest.mark.parametrize("zdate, expected", [
+    # A valid date keeps its fractional-second truncation from before the fix.
+    (633263721.5, ios_handler.APPLE_TIME + 633263721),
+    # #19-style placeholder: APPLE_TIME + ZDATE is still before the Unix epoch.
+    (-980367545.6843619, 0),
+    # A missing date previously raised TypeError on int(None).
+    (None, 0),
+])
+def test_call_records_clamp_placeholder_dates(zdate, expected):
+    chat = ChatStore(Device.ANDROID)
+    data = ChatCollection()
+    ios_handler.process_call_record(make_call_row(zdate), chat, data, Timing(0))
+    call = chat.get_message("CALL1")
+    assert call.timestamp == expected
+    if expected == 0:
+        assert call.time == "00:00"
+    assert "voice call" in call.data
+
+
+def make_contacts_db(rows, with_lid=True):
+    """Build an in-memory ZWAADDRESSBOOKCONTACT table.
+
+    Each row is (ZWHATSAPPID, ZFULLNAME, ZABOUTTEXT) or, when with_lid is set,
+    (ZWHATSAPPID, ZLID, ZFULLNAME, ZABOUTTEXT).
+    """
+    columns = "ZWHATSAPPID TEXT, ZLID TEXT, ZFULLNAME TEXT, ZABOUTTEXT TEXT"
+    if not with_lid:
+        columns = "ZWHATSAPPID TEXT, ZFULLNAME TEXT, ZABOUTTEXT TEXT"
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute(f"CREATE TABLE ZWAADDRESSBOOKCONTACT ({columns})")
+    placeholders = ", ".join("?" * len(rows[0])) if rows else ""
+    for row in rows:
+        db.execute(f"INSERT INTO ZWAADDRESSBOOKCONTACT VALUES ({placeholders})", row)
+    return db
+
+
+class TestContactsDuplicateWhatsAppIds:
+    """The iOS address book can map several entries to one WhatsApp ID."""
+
+    def test_duplicate_ids_do_not_raise(self):
+        """Regression: add_chat() raises ValueError on an existing chat ID."""
+        db = make_contacts_db([
+            ("1555000@s.whatsapp.net", None, "First Name", None),
+            ("1555000@s.whatsapp.net", None, "Second Name", None),
+        ])
+        data = ChatCollection()
+        ios_handler.contacts(db, data)
+        assert len(data) == 1
+
+    def test_first_non_empty_values_are_kept(self):
+        db = make_contacts_db([
+            ("1555000@s.whatsapp.net", None, "First Name", None),
+            ("1555000@s.whatsapp.net", None, "Second Name", "hello there"),
+        ])
+        data = ChatCollection()
+        ios_handler.contacts(db, data)
+        chat = data.get_chat("1555000@s.whatsapp.net")
+        assert chat.name == "First Name"
+        # A field left empty by the first row is filled in by a later one.
+        assert chat.status == "hello there"
+
+    def test_lid_from_a_later_duplicate_is_registered_as_an_alias(self):
+        db = make_contacts_db([
+            ("1555000@s.whatsapp.net", None, "First Name", None),
+            ("1555000@s.whatsapp.net", "9988@lid", "Second Name", None),
+        ])
+        data = ChatCollection()
+        ios_handler.contacts(db, data)
+        chat = data.get_chat("1555000@s.whatsapp.net")
+        assert "9988@lid" in chat.aliases
+        # The alias must resolve to the same chat.
+        assert data.get_chat("9988@lid") is chat
+
+    def test_repeated_lid_is_not_added_twice(self):
+        db = make_contacts_db([
+            ("1555000@s.whatsapp.net", "9988@lid", "First Name", None),
+            ("1555000@s.whatsapp.net", "9988@lid", "Second Name", None),
+        ])
+        data = ChatCollection()
+        ios_handler.contacts(db, data)
+        assert data.get_chat("1555000@s.whatsapp.net").aliases == ["9988@lid"]
+
+    def test_distinct_ids_are_still_separate_chats(self):
+        db = make_contacts_db([
+            ("1555000@s.whatsapp.net", None, "First Name", None),
+            ("1555001@s.whatsapp.net", None, "Other Name", None),
+        ])
+        data = ChatCollection()
+        ios_handler.contacts(db, data)
+        assert len(data) == 2
+        assert data.get_chat("1555001@s.whatsapp.net").name == "Other Name"
+
+    def test_bare_numbers_are_normalised_before_deduplication(self):
+        """A bare number and its @s.whatsapp.net form are the same contact."""
+        db = make_contacts_db([
+            ("1555000", None, "First Name", None),
+            ("1555000@s.whatsapp.net", None, "Second Name", None),
+        ])
+        data = ChatCollection()
+        ios_handler.contacts(db, data)
+        assert len(data) == 1
+
+    def test_null_ids_are_skipped(self):
+        db = make_contacts_db([
+            (None, None, "No Id", None),
+            ("1555000@s.whatsapp.net", None, "First Name", None),
+        ])
+        data = ChatCollection()
+        ios_handler.contacts(db, data)
+        assert len(data) == 1
+
+    def test_works_without_a_zlid_column(self):
+        """Older WhatsApp versions have no ZLID column."""
+        db = make_contacts_db([
+            ("1555000@s.whatsapp.net", "First Name", None),
+            ("1555000@s.whatsapp.net", "Second Name", None),
+        ], with_lid=False)
+        data = ChatCollection()
+        ios_handler.contacts(db, data)
+        assert len(data) == 1
+        assert data.get_chat("1555000@s.whatsapp.net").name == "First Name"
 
 
 def make_content(metadata):
@@ -15,7 +235,7 @@ def make_content(metadata):
 
 
 def make_message():
-    return Message(from_me=1, timestamp=0, time=0, key_id="k", message_type=0)
+    return Message(from_me=1, timestamp=1792700001, time=1792700001, key_id="k", message_type=0)
 
 
 def quoted_metadata(parent_id):
@@ -26,13 +246,13 @@ def quoted_metadata(parent_id):
 @pytest.mark.parametrize("parent_id", ["A" * 20, "B" * 22, "C" * 16])
 def test_quoted_reply_detected_for_any_parent_id_length(parent_id):
     message = make_message()
-    message_map = {parent_id[:17]: "parent text"}
+    message_map = {parent_id: "parent text"}
 
     process_message_data(
-        message, make_content(quoted_metadata(parent_id)), False, None, message_map, False
+        message, make_content(quoted_metadata(parent_id)), False, None, message_map
     )
 
-    assert message.reply == parent_id[:17]
+    assert message.reply == parent_id
     assert message.quoted_data == "parent text"
 
 
@@ -41,24 +261,163 @@ def test_non_reply_metadata_starting_with_tag_byte_is_ignored():
 
     # Length byte claims 30 bytes but only 2 follow, so this is not a quoted reply.
     process_message_data(
-        message, make_content(b"\x2a\x1e\xff\xfe"), False, None, {}, False
+        message, make_content(b"\x2a\x1e\xff\xfe"), False, None, {}
     )
 
     assert message.reply is None
     assert message.quoted_data is None
 
 
-def test_no_reply_flag_skips_quoted_reply_parsing():
-    message = make_message()
-    parent_id = "D" * 20
+class TestNormalizePhoneLabel(unittest.TestCase):
+    """Tests for normalize_phone_label."""
 
-    process_message_data(
-        message,
-        make_content(quoted_metadata(parent_id)),
-        False,
-        None,
-        {parent_id[:17]: "parent text"},
-        True,
-    )
+    def test_bidi_formatted_number_matches_plain_form(self):
+        """Both backups of the same number yield the same bare number."""
+        before = "+1 (202) 555-0123"
+        after = "\u202a+1\u00a0(202)\u00a0555\u20110123\u202c"
 
-    assert message.reply is None
+        self.assertEqual(normalize_phone_label(before), "+1202555-0123")
+        self.assertEqual(normalize_phone_label(after), "+1202555-0123")
+        # The whole point: both backups produce the same sender label
+        self.assertEqual(
+            normalize_phone_label(before),
+            normalize_phone_label(after),
+        )
+
+    def test_isolates_thin_spaces_and_non_breaking_hyphens(self):
+        label = "\u2066+1\u2009202\u200a555\u20110123\u2069"
+        self.assertEqual(normalize_phone_label(label), "+1202555-0123")
+
+    def test_left_to_right_mark_is_removed(self):
+        label = "\u200e+1 \u200f(202) 555-0123"
+        self.assertEqual(normalize_phone_label(label), "+1202555-0123")
+
+    def test_fullwidth_digits_are_folded(self):
+        label = "\uff0b\uff11 (\uff12\uff10\uff12) \uff15\uff15\uff15-\uff10\uff11\uff12\uff13"
+        self.assertEqual(normalize_phone_label(label), "+1202555-0123")
+
+    def test_dash_variants_become_the_ascii_hyphen(self):
+        for label in (
+            "+1 (202) 555\u20110123",  # non-breaking hyphen
+            "+1 (202) 555\u20130123",  # en dash
+            "+1 (202) 555\u20140123",  # em dash
+            "+1 (202) 555\u20150123",  # horizontal bar
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(normalize_phone_label(label), "+1202555-0123")
+
+    def test_decorative_separators_are_removed(self):
+        self.assertEqual(normalize_phone_label("+1.202.555.0123"), "+12025550123")
+        self.assertEqual(normalize_phone_label("+1/202/555/0123"), "+12025550123")
+
+    def test_plain_digits_unchanged(self):
+        self.assertEqual(normalize_phone_label("12025550123"), "12025550123")
+
+    def test_contact_names_are_preserved(self):
+        """Labels that are not phone-like must be returned untouched."""
+        for name in (
+            "John Doe",
+            "Mom \U0001f618",
+            "\u202aOffice Team\u202c",
+            "3 Amigos",
+            "+1 (202) 555-0123 ext. 42",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(normalize_phone_label(name), name)
+
+    def test_empty_and_none(self):
+        self.assertEqual(normalize_phone_label(""), "")
+        self.assertIsNone(normalize_phone_label(None))
+
+    def test_no_digits_is_not_phone_like(self):
+        label = "\u202a+\u00a0-()\u202c"
+        self.assertEqual(normalize_phone_label(label), label)
+
+    def test_normalization_is_idempotent(self):
+        label = "\u202a+1\u00a0(202)\u00a0555\u20110123\u202c"
+        once = normalize_phone_label(label)
+        self.assertEqual(once, "+1202555-0123")
+        self.assertEqual(normalize_phone_label(once), once)
+
+
+class TestSenderAssignment(unittest.TestCase):
+    """Sender labels are reduced to bare phone numbers when assigned."""
+
+    MEMBER_JID = "12025550123@s.whatsapp.net"
+    BIDI_LABEL = "\u202a+1\u00a0(202)\u00a0555\u20110123\u202c"
+    BARE_LABEL = "+1202555-0123"
+
+    def _make_data(self, name=None):
+        data = ChatCollection()
+        data.add_chat(self.MEMBER_JID, ChatStore(Device.IOS, name))
+        return data
+
+    def _make_message(self):
+        return Message(
+            from_me=0,
+            timestamp=0,
+            time="00:00",
+            key_id="key",
+            timezone_offset=Timing(0),
+            message_type=1
+        )
+
+    def _make_content(self):
+        return {
+            "ZISFROMME": 0,
+            "ZMEMBERJID": self.MEMBER_JID,
+            "ZMESSAGETYPE": 1,
+            "ZMETADATA": None,
+            "ZTEXT": "Hello there",
+        }
+
+    def test_process_message_data_normalizes_sender(self):
+        data = self._make_data(self.BIDI_LABEL)
+        message = self._make_message()
+
+        ios_handler.process_message_data(message, self._make_content(), True, data, {})
+
+        self.assertEqual(message.sender, self.BARE_LABEL)
+        self.assertEqual(message.data, "Hello there")
+
+    def test_process_message_data_sender_fallback_normalized(self):
+        data = self._make_data()
+        message = self._make_message()
+
+        ios_handler.process_message_data(message, self._make_content(), True, data, {})
+
+        # The fallback JID local part is a bare number already
+        self.assertEqual(message.sender, "12025550123")
+
+    def test_process_message_data_preserves_contact_name(self):
+        data = self._make_data("John Doe")
+        message = self._make_message()
+
+        ios_handler.process_message_data(message, self._make_content(), True, data, {})
+
+        self.assertEqual(message.sender, "John Doe")
+
+    def test_process_call_record_normalizes_sender(self):
+        data = self._make_data(self.BIDI_LABEL)
+        content = {
+            "ZCALLIDSTRING": "call-1",
+            "ZGROUPCALLCREATORUSERJIDSTRING": self.MEMBER_JID,
+            "ZGROUPJIDSTRING": None,
+            "ZDATE": 0,
+            "ZOUTCOME": 0,
+            "ZDURATION": 30,
+            "ZVIDEO": 0,
+            "ZMISSED": 1,
+            "ZINCOMING": 1,
+            "bytes_transferred": 100,
+        }
+        chat = ChatStore(Device.ANDROID, "WhatsApp Calls")
+
+        ios_handler.process_call_record(content, chat, data, Timing(0))
+
+        call = chat.get_message("call-1")
+        self.assertEqual(call.sender, self.BARE_LABEL)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -7,30 +7,42 @@ import unicodedata
 import re
 import math
 import shutil
-from bleach import clean as sanitize
-from markupsafe import Markup
-from datetime import datetime, timedelta
+import base64
+import hashlib
+import hmac
+import ntpath
+import posixpath
+from markupsafe import Markup, escape
+from datetime import datetime, timedelta, date
 from enum import IntEnum
 from tqdm import tqdm
 from Whatsapp_Chat_Exporter.data_model import ChatCollection, ChatStore, Timing
-from typing import Dict, List, Optional, Tuple, Union, Any
-try:
-    from enum import StrEnum, IntEnum
-except ImportError:
-    # < Python 3.11
-    # This should be removed when the support for Python 3.10 ends. (31 Oct 2026)
-    from enum import Enum
-
-    class StrEnum(str, Enum):
-        pass
-
-    class IntEnum(int, Enum):
-        pass
+from Whatsapp_Chat_Exporter.sanitizer import sanitize_except
+from typing import Any
+from enum import StrEnum, IntEnum
+from pathlib import Path
 
 MAX_SIZE = 4 * 1024 * 1024  # Default 4MB
+LARGE_HTML_SIZE = 25 * 1024 * 1024  # Browsers may not display files much larger than this in full
 ROW_SIZE = 0x3D0
-CURRENT_TZ_OFFSET = datetime.now().astimezone().utcoffset().seconds / 3600
+_TAILWIND_URL = "https://cdnjs.cloudflare.com/ajax/libs/tailwindcss-browser/4.3.5/index.global.min.js"
+_TAILWIND_SHA512 = "sha512-xCs21RNfgPY1W7cfdGRgRrPeXBUEYMc2sOngj6u7tWum4FtlCIRmFpDBUZ8pJUVeV3rSnPIHeqkhOawpfqM3Dg=="
 
+
+def _download(url: str) -> bytes:
+    """Download url, naming the exporter as the User-Agent.
+
+    Some hosts, such as w3schools, reject Python's default User-Agent with HTTP 403.
+    """
+    import urllib.request
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        user_agent = f"WhatsApp-Chat-Exporter/{version('whatsapp_chat_exporter')}"
+    except PackageNotFoundError:
+        user_agent = "WhatsApp-Chat-Exporter"
+    request = urllib.request.Request(url, headers={"User-Agent": user_agent})
+    with urllib.request.urlopen(request) as resp:
+        return resp.read()
 
 
 def convert_time_unit(time_second: int) -> str:
@@ -89,7 +101,7 @@ def bytes_to_readable(size_bytes: int) -> str:
     i = int(math.floor(math.log(size_bytes, 1024)))
     p = math.pow(1024, i)
     s = round(size_bytes / p, 2)
-    return "%s %s" % (s, size_name[i])
+    return f"{s} {size_name[i]}"
 
 
 def readable_to_bytes(size_str: str) -> int:
@@ -121,25 +133,27 @@ def readable_to_bytes(size_str: str) -> int:
         return int(size_str)
     match = re.fullmatch(r'^(\d+(\.\d*)?)\s*([KMGTPEZY]?B)?$', size_str)
     if not match:
-        raise ValueError("Invalid size format for size_str. Expected format like '10MB', '1024GB', or '512'.")
+        raise ValueError(
+            "Invalid size format for size_str. Expected format like '10MB', '1024GB', or '512'.")
     unit = ''.join(filter(str.isalpha, size_str)).strip()
     number = ''.join(c for c in size_str if c.isdigit() or c == '.').strip()
     return int(float(number) * SIZE_UNITS[unit])
 
 
-def sanitize_except(html: str) -> Markup:
-    """Sanitizes HTML, only allowing <br> tag.
+def _date_from_timestamp(timestamp: int | float) -> date | None:
+    """System-local date for a timestamp, or None when the platform cannot render it.
 
-    Args:
-        html: The HTML string to sanitize.
-
-    Returns:
-        A Markup object containing the sanitized HTML.
+    TODO Note: once the tree is no longer frozen, prefer re-expressing this and the
+    media_timestamp epoch fallback on top of one shared safe_fromtimestamp
+    primitive instead of separate per-module guards.
     """
-    return Markup(sanitize(html, tags=["br"]))
+    try:
+        return datetime.fromtimestamp(timestamp).date()
+    except (OSError, OverflowError, ValueError):
+        return None
 
 
-def determine_day(last: int, current: int) -> Optional[datetime.date]:
+def determine_day(last: int, current: int) -> date | None:
     """Determines if the day has changed between two timestamps. Exposed to Jinja's environment.
 
     Args:
@@ -147,14 +161,18 @@ def determine_day(last: int, current: int) -> Optional[datetime.date]:
         current: The timestamp of the current message.
 
     Returns:
-        The date of the current message if it's a different day than the last message, otherwise None.
+        The date of the current message if it's a different day than the last message,
+        otherwise None. Also None when either timestamp cannot be rendered as a date,
+        in which case no separator is shown.
+    
+    Notes:
+        TODO: The current behavior fix the crash but may not be canonical to WhatsApp.
     """
-    last = datetime.fromtimestamp(last).date()
-    current = datetime.fromtimestamp(current).date()
-    if last == current:
+    _last = _date_from_timestamp(last)
+    _current = _date_from_timestamp(current)
+    if _last is None or _current is None or _last == _current:
         return None
-    else:
-        return current
+    return _current
 
 
 def check_update(include_beta: bool = False) -> int:
@@ -174,11 +192,14 @@ def check_update(include_beta: bool = False) -> int:
         with raw:
             package_info = json.load(raw)
             if include_beta:
-                all_versions = [version.parse(v) for v in package_info["releases"].keys()]
-                latest_version = max(all_versions, key=lambda v: (v.release, v.pre))
+                all_versions = [version.parse(
+                    v) for v in package_info["releases"].keys()]
+                latest_version = max(
+                    all_versions, key=lambda v: (v.release, v.pre))
             else:
                 latest_version = version.parse(package_info["info"]["version"])
-            current_version = version.parse(importlib.metadata.version("whatsapp_chat_exporter"))
+            current_version = version.parse(
+                importlib.metadata.version("whatsapp_chat_exporter"))
             if current_version < latest_version:
                 logging.info(
                     "===============Update===============\n"
@@ -187,11 +208,34 @@ def check_update(include_beta: bool = False) -> int:
                     f"Latest version: {latest_version}"
                 )
                 pip_cmd = "pip" if platform == "win32" else "pip3"
-                logging.info(f"Update with: {pip_cmd} install --upgrade whatsapp-chat-exporter {'--pre' if include_beta else ''}")
+                logging.info(
+                    f"Update with: {pip_cmd} install --upgrade whatsapp-chat-exporter {'--pre' if include_beta else ''}")
                 logging.info("====================================")
             else:
-                logging.info("You are using the latest version of WhatsApp Chat Exporter.")
+                logging.info(
+                    "You are using the latest version of WhatsApp Chat Exporter.")
     return 0
+
+
+def warn_about_large_html_files(output_folder: str) -> None:
+    """Warn about HTML files in the output folder that browsers may not display in full."""
+    large_files: list[tuple[str, int]] = []
+    with os.scandir(output_folder) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".html") or not entry.is_file():
+                continue
+            file_size = entry.stat().st_size
+            if file_size > LARGE_HTML_SIZE:
+                large_files.append((entry.name, file_size))
+    large_files.sort(key=lambda item: item[1], reverse=True)
+
+    if large_files:
+        listing = "\n".join(f"  {name} ({bytes_to_readable(size)})" for name, size in large_files)
+        logging.warning(
+            f"{len(large_files)} chat(s) produced a very large HTML file, "
+            f"which browsers may not display in full:\n{listing}\n"
+            "Re-run with --size 0 to split large chats into smaller files."
+        )
 
 
 def rendering(
@@ -201,6 +245,8 @@ def rendering(
     msgs,
     contact,
     w3css,
+    tailwindcss,
+    embed_css,
     chat,
     headline,
     next=False,
@@ -213,6 +259,9 @@ def rendering(
     if "??" not in headline:
         raise ValueError("Headline must contain '??' to replace with name")
     headline = headline.replace("??", name)
+    # Create a temporary lookup map only at render-time;
+    # media preview in reply is a UI-specific concern and
+    # is ignored by the core database processing
     with open(output_file_name, "w", encoding="utf-8") as f:
         f.write(
             template.render(
@@ -222,11 +271,14 @@ def rendering(
                 their_avatar=chat.their_avatar,
                 their_avatar_thumb=their_avatar_thumb,
                 w3css=w3css,
+                tailwindcss=tailwindcss,
+                embed_css=embed_css,
                 next=next,
                 previous=previous,
                 status=chat.status,
                 media_base=chat.media_base,
-                headline=headline
+                headline=headline,
+                msg_map={m.key_id: m for m in msgs}.get
             )
         )
 
@@ -244,7 +296,7 @@ def import_from_json(json_file: str, data: ChatCollection):
         json_file: The path to the JSON file.
         data: The dictionary to store the imported chat data.
     """
-    with open(json_file, "r") as f:
+    with open(json_file, encoding="utf-8") as f:
         temp_data = json.loads(f.read())
     total_row_number = len(tuple(temp_data.keys()))
     with tqdm(total=total_row_number, desc="Importing chats from JSON", unit="chat", leave=False) as pbar:
@@ -253,31 +305,32 @@ def import_from_json(json_file: str, data: ChatCollection):
             data.add_chat(jid, chat)
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
-    logging.info(f"Imported {total_row_number} chats from JSON in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Imported {total_row_number} chats from JSON in {convert_time_unit(total_time)}")
 
 
 class IncrementalMerger:
     """Handles incremental merging of WhatsApp chat exports."""
-    
+
     def __init__(self, pretty_print_json: int, avoid_encoding_json: bool):
         """Initialize the merger with JSON formatting options.
-        
+
         Args:
             pretty_print_json: JSON indentation level.
             avoid_encoding_json: Whether to avoid ASCII encoding.
         """
         self.pretty_print_json = pretty_print_json
         self.avoid_encoding_json = avoid_encoding_json
-    
-    def _get_json_files(self, source_dir: str) -> List[str]:
+
+    def _get_json_files(self, source_dir: str) -> list[str]:
         """Get list of JSON files from source directory.
-        
+
         Args:
             source_dir: Path to the source directory.
-            
+
         Returns:
             List of JSON filenames.
-            
+
         Raises:
             SystemExit: If no JSON files are found.
         """
@@ -285,13 +338,13 @@ class IncrementalMerger:
         if not json_files:
             logging.error("No JSON files found in the source directory.")
             raise SystemExit(1)
-        
+
         logging.debug("JSON files found:", json_files)
         return json_files
 
     def _copy_new_file(self, source_path: str, target_path: str, target_dir: str, json_file: str) -> None:
         """Copy a new JSON file to target directory.
-        
+
         Args:
             source_path: Path to source file.
             target_path: Path to target file.
@@ -302,36 +355,36 @@ class IncrementalMerger:
         os.makedirs(target_dir, exist_ok=True)
         shutil.copy2(source_path, target_path)
 
-    def _load_chat_data(self, file_path: str) -> Dict[str, Any]:
+    def _load_chat_data(self, file_path: str) -> dict[str, Any]:
         """Load JSON data from file.
-        
+
         Args:
             file_path: Path to JSON file.
-            
+
         Returns:
             Loaded JSON data.
         """
-        with open(file_path, 'r') as file:
+        with open(file_path, encoding="utf-8") as file:
             return json.load(file)
 
-    def _parse_chats_from_json(self, data: Dict[str, Any]) -> Dict[str, Any]:
+    def _parse_chats_from_json(self, data: dict[str, Any]) -> dict[str, Any]:
         """Parse JSON data into ChatStore objects.
-        
+
         Args:
             data: Raw JSON data.
-            
+
         Returns:
             Dictionary of JID to ChatStore objects.
         """
         return {jid: ChatStore.from_json(chat) for jid, chat in data.items()}
 
-    def _merge_chat_stores(self, source_chats: Dict[str, Any], target_chats: Dict[str, Any]) -> Dict[str, Any]:
+    def _merge_chat_stores(self, source_chats: dict[str, Any], target_chats: dict[str, Any]) -> dict[str, Any]:
         """Merge source chats into target chats.
-        
+
         Args:
             source_chats: Source ChatStore objects.
             target_chats: Target ChatStore objects.
-            
+
         Returns:
             Merged ChatStore objects.
         """
@@ -342,37 +395,37 @@ class IncrementalMerger:
                 target_chats[jid] = chat
         return target_chats
 
-    def _serialize_chats(self, chats: Dict[str, Any]) -> Dict[str, Any]:
+    def _serialize_chats(self, chats: dict[str, Any]) -> dict[str, Any]:
         """Serialize ChatStore objects to JSON format.
-        
+
         Args:
             chats: Dictionary of ChatStore objects.
-            
+
         Returns:
             Serialized JSON data.
         """
         return {jid: chat.to_json() for jid, chat in chats.items()}
 
-    def _has_changes(self, merged_data: Dict[str, Any], original_data: Dict[str, Any]) -> bool:
+    def _has_changes(self, merged_data: dict[str, Any], original_data: dict[str, Any]) -> bool:
         """Check if merged data differs from original data.
-        
+
         Args:
             merged_data: Merged JSON data.
             original_data: Original JSON data.
-            
+
         Returns:
             True if changes detected, False otherwise.
         """
         return json.dumps(merged_data, sort_keys=True) != json.dumps(original_data, sort_keys=True)
 
-    def _save_merged_data(self, target_path: str, merged_data: Dict[str, Any]) -> None:
+    def _save_merged_data(self, target_path: str, merged_data: dict[str, Any]) -> None:
         """Save merged data to target file.
-        
+
         Args:
             target_path: Path to target file.
             merged_data: Merged JSON data.
         """
-        with open(target_path, 'w') as merged_file:
+        with open(target_path, 'w', encoding="utf-8") as merged_file:
             json.dump(
                 merged_data,
                 merged_file,
@@ -382,36 +435,39 @@ class IncrementalMerger:
 
     def _merge_json_file(self, source_path: str, target_path: str, json_file: str) -> None:
         """Merge a single JSON file.
-        
+
         Args:
             source_path: Path to source file.
             target_path: Path to target file.
             json_file: Name of the JSON file.
         """
-        logging.info(f"Merging '{json_file}' with existing file in target directory...", extra={"clear": True})
-        
+        logging.info(f"Merging '{json_file}' with existing file in target directory...", extra={
+                     "clear": True})
+
         source_data = self._load_chat_data(source_path)
         target_data = self._load_chat_data(target_path)
-        
+
         source_chats = self._parse_chats_from_json(source_data)
         target_chats = self._parse_chats_from_json(target_data)
-        
+
         merged_chats = self._merge_chat_stores(source_chats, target_chats)
         merged_data = self._serialize_chats(merged_chats)
-        
+
         if self._has_changes(merged_data, target_data):
-            logging.info(f"Changes detected in '{json_file}', updating target file...")
+            logging.info(
+                f"Changes detected in '{json_file}', updating target file...")
             self._save_merged_data(target_path, merged_data)
         else:
-            logging.info(f"No changes detected in '{json_file}', skipping update.")
+            logging.info(
+                f"No changes detected in '{json_file}', skipping update.")
 
     def _should_copy_media_file(self, source_file: str, target_file: str) -> bool:
         """Check if media file should be copied.
-        
+
         Args:
             source_file: Path to source media file.
             target_file: Path to target media file.
-            
+
         Returns:
             True if file should be copied, False otherwise.
         """
@@ -419,7 +475,7 @@ class IncrementalMerger:
 
     def _merge_media_directories(self, source_dir: str, target_dir: str, media_dir: str) -> None:
         """Merge media directories from source to target.
-        
+
         Args:
             source_dir: Source directory path.
             target_dir: Target directory path.
@@ -427,45 +483,48 @@ class IncrementalMerger:
         """
         source_media_path = os.path.join(source_dir, media_dir)
         target_media_path = os.path.join(target_dir, media_dir)
-        
-        logging.info(f"Merging media directories. Source: {source_media_path}, target: {target_media_path}")
-        
+
+        logging.info(
+            f"Merging media directories. Source: {source_media_path}, target: {target_media_path}")
+
         if not os.path.exists(source_media_path):
             return
-        
+
         for root, _, files in os.walk(source_media_path):
             relative_path = os.path.relpath(root, source_media_path)
             target_root = os.path.join(target_media_path, relative_path)
             os.makedirs(target_root, exist_ok=True)
-            
+
             for file in files:
                 source_file = os.path.join(root, file)
                 target_file = os.path.join(target_root, file)
-                
+
                 if self._should_copy_media_file(source_file, target_file):
-                    logging.debug(f"Copying '{source_file}' to '{target_file}'...")
+                    logging.debug(
+                        f"Copying '{source_file}' to '{target_file}'...")
                     shutil.copy2(source_file, target_file)
 
     def merge(self, source_dir: str, target_dir: str, media_dir: str) -> None:
         """Merge JSON files and media from source to target directory.
-        
+
         Args:
             source_dir: The path to the source directory containing JSON files.
             target_dir: The path to the target directory to merge into.
             media_dir: The path to the media directory.
         """
         json_files = self._get_json_files(source_dir)
-        
+
         logging.info("Starting incremental merge process...")
         for json_file in json_files:
             source_path = os.path.join(source_dir, json_file)
             target_path = os.path.join(target_dir, json_file)
-            
+
             if not os.path.exists(target_path):
-                self._copy_new_file(source_path, target_path, target_dir, json_file)
+                self._copy_new_file(source_path, target_path,
+                                    target_dir, json_file)
             else:
                 self._merge_json_file(source_path, target_path, json_file)
-        
+
         self._merge_media_directories(source_dir, target_dir, media_dir)
 
 
@@ -483,7 +542,7 @@ def incremental_merge(source_dir: str, target_dir: str, media_dir: str, pretty_p
     merger.merge(source_dir, target_dir, media_dir)
 
 
-def get_file_name(contact: str, chat: ChatStore) -> Tuple[str, str]:
+def get_file_name(contact: str, chat: ChatStore) -> tuple[str, str]:
     """Generates a sanitized filename and contact name for a chat.
 
     Args:
@@ -531,14 +590,14 @@ def get_cond_for_empty(enable: bool, jid_field: str, broadcast_field: str) -> st
 
 def _get_group_condition(jid: str, platform: str) -> str:
     """Generate platform-specific group identification condition.
-    
+
     Args:
         jid: The JID column name.
         platform: The platform ("android" or "ios").
-        
+
     Returns:
         SQL condition string for group identification.
-        
+
     Raises:
         ValueError: If platform is not supported.
     """
@@ -552,11 +611,11 @@ def _get_group_condition(jid: str, platform: str) -> str:
 
 
 def get_chat_condition(
-    filter: Optional[List[str]],
+    filter: list[str] | None,
     include: bool,
-    columns: List[str],
-    jid: Optional[str] = None,
-    platform: Optional[str] = None
+    columns: list[str],
+    jid: str | None = None,
+    platform: str | None = None
 ) -> str:
     """Generates a SQL condition for filtering chats based on inclusion or exclusion criteria.
 
@@ -579,7 +638,7 @@ def get_chat_condition(
     """
     if not filter:
         return ""
-    
+
     if jid is not None and len(columns) < 2:
         raise ValueError(
             "There must be at least two elements in argument columns if jid is not None")
@@ -603,13 +662,84 @@ def get_chat_condition(
         # Secondary column condition for groups
         if len(columns) > 1 and is_group_condition:
             if include:
-                group_condition = f" OR ({columns[1]} {operator} '%{chat}%' AND {is_group_condition})" 
+                group_condition = f" OR ({columns[1]} {operator} '%{chat}%' AND {is_group_condition})"
             else:
                 group_condition = f" AND ({columns[1]} {operator} '%{chat}%' AND {is_group_condition})"
             conditions.append(group_condition)
 
     combined_conditions = "".join(conditions)
     return f"AND ({combined_conditions})"
+
+
+def sanitize_path_join(resolved_base: str, raw_path: str) -> str | None:
+    """Sanitizes a path by joining it with a resolved base path and ensuring it's within the base.
+
+    Args:
+        resolved_base (str): The normalized, absolute base path (e.g., via os.path.abspath). Trusted data.
+        raw_path (str): The raw path to join. Untrusted data.
+
+    Returns:
+        str | None: The sanitized path or None if invalid.
+    """
+    if not raw_path or "\x00" in raw_path:
+        return None
+
+    clean = raw_path.replace("\\", "/").lstrip("/")
+
+    # Strip Windows drive letters (e.g., "C:foo" -> "foo"), without misinterpreting "::$DATA"
+    if len(clean) >= 2 and clean[1] == ":" and clean[0].isalpha():
+        clean = clean[2:].lstrip("/")
+
+    parts = [p for p in clean.split("/") if p not in ("", ".", "..")]
+
+    if parts and parts[0].startswith("~"):
+        parts[0] = parts[0].lstrip("~")
+        if not parts[0]:
+            parts.pop(0)
+
+    if not parts:
+        return None
+
+    # Strip Windows Alternate Data Streams (e.g., file.txt::$DATA -> file.txt)
+    parts[-1] = parts[-1].split(":")[0]
+    if not parts[-1]:
+        return None
+
+    # Ensure the destination is within the resolved base directory
+    destination = os.path.abspath(os.path.join(resolved_base, *parts))
+    base_prefix = resolved_base if resolved_base.endswith(os.sep) else resolved_base + os.sep
+    if not destination.startswith(base_prefix):
+        return None
+
+    return destination
+
+
+def _to_html_media_path(path: str | Path, media_folder: str | Path) -> str:
+    """Convert a filesystem media path into a browser-safe relative POSIX path."""
+    if isinstance(path, Path):
+        path = str(path)
+    if isinstance(media_folder, Path):
+        media_folder = str(media_folder)
+
+    is_windows_path = (
+        "\\" in path
+        or "\\" in media_folder
+        or bool(ntpath.splitdrive(path)[0])
+        or bool(ntpath.splitdrive(media_folder)[0])
+    )
+
+    path_mod = ntpath if is_windows_path else posixpath
+    try:
+        rel_path = path_mod.relpath(
+            path_mod.normpath(path),
+            path_mod.normpath(media_folder),
+        )
+    except ValueError:
+        rel_path = path
+
+    if rel_path == ".":
+        return ""
+    return rel_path.replace("\\", "/")
 
 
 # Android Specific
@@ -623,6 +753,10 @@ CRYPT14_OFFSETS = (
     {"iv": 67, "db": 196},
 )
 
+# 1, 25 = image/jpeg, 3, 28 = video/mp4, 13, 62 = video/mp4 (GIF),
+# 42, 43 = view-once image/video, 57 = image/jpeg
+MEDIA_WITH_CAPTION = {1, 3, 13, 25, 28, 42, 43, 57, 62}
+
 
 class Crypt(IntEnum):
     CRYPT15 = 15
@@ -635,87 +769,96 @@ class DbType(StrEnum):
     CONTACT = "contact"
 
 
-def determine_metadata(content: sqlite3.Row, init_msg: Optional[str]) -> Optional[str]:
+def determine_metadata(content: sqlite3.Row, init_msg: str | None) -> Markup | None:
     """Determines the metadata of a message.
 
     Args:
         content (sqlite3.Row): A row from the messages table.
-        init_msg (Optional[str]): The initial message, if any.
+        init_msg (str | None): The initial message, if any.
 
     Returns:
-        The metadata as a string or None if the type is unsupported.
+        A Markup object containing the metadata, or None if the type is unsupported.
     """
-    msg = init_msg if init_msg else ""
+    msg = escape(init_msg) if init_msg else Markup("")
     if content["is_me_joined"] == 1:  # Override
-        return f"You were added into the group by {msg}"
+        return Markup("You were added into the group by ") + msg
     if content["action_type"] == 1:
-        msg += f''' changed the group name to "{content['data']}"'''
+        msg += Markup(' changed the group name to "') + \
+            escape(content['data'] or "") + Markup('"')
     elif content["action_type"] == 4:
-        msg += " was added to the group"
+        msg += Markup(" was added to the group")
     elif content["action_type"] == 5:
-        msg += " left the group"
+        msg += Markup(" left the group")
     elif content["action_type"] == 6:
-        msg += f" changed the group icon"
+        msg += Markup(" changed the group icon")
     elif content["action_type"] == 7:
-        msg = "You were removed"
+        msg = Markup("You were removed")
     elif content["action_type"] == 8:
-        msg += ("WhatsApp Internal Error Occurred: "
-                "you cannot send message to this group")
+        msg += Markup("WhatsApp Internal Error Occurred: "
+                      "you cannot send message to this group")
     elif content["action_type"] == 9:
-        msg += " created a broadcast channel"
+        msg += Markup(" created a broadcast channel")
     elif content["action_type"] == 10:
         try:
-            old = content['old_jid'].split('@')[0]
-            new = content['new_jid'].split('@')[0]
+            old = escape(content['old_jid'].split('@')[0])
+            new = escape(content['new_jid'].split('@')[0])
         except (AttributeError, IndexError):
             return None
         else:
-            msg = f"{old} changed their number to {new}"
+            msg = old + Markup(" changed their number to ") + new
     elif content["action_type"] == 11:
-        msg += f''' created a group with name: "{content['data']}"'''
+        msg += Markup(' created a group with name: "') + \
+            escape(content['data'] or "") + Markup('"')
     elif content["action_type"] == 12:
-        msg += f" added someone"  # TODO: Find out who
+        msg += Markup(" added someone")  # TODO: Find out who
     elif content["action_type"] == 13:
         return  # Someone left the group
     elif content["action_type"] == 14:
-        msg += f" removed someone"  # TODO: Find out who
+        msg += Markup(" removed someone")  # TODO: Find out who
     elif content["action_type"] == 15:
         return  # Someone promoted someone as an admin
     elif content["action_type"] == 18:
         if msg != "You":
-            msg = f"The security code between you and {msg} changed"
+            msg = Markup("The security code between you and ") + \
+                msg + Markup(" changed")
         else:
-            msg = "The security code in this chat changed"
+            msg = Markup("The security code in this chat changed")
     elif content["action_type"] == 19:
-        msg = "This chat is now end-to-end encrypted"
+        msg = Markup("This chat is now end-to-end encrypted")
     elif content["action_type"] == 20:
-        msg = "Someone joined this group by using a invite link"  # TODO: Find out who
+        # TODO: Find out who
+        msg = Markup("Someone joined this group by using a invite link")
     elif content["action_type"] == 27:
-        msg += " changed the group description to:<br>"
-        msg += (content['data'] or "Unknown").replace("\n", '<br>')
+        # Escape the description first, then replace literal newlines with <br>.
+        # Any <br> that was already in the description text becomes &lt;br&gt;.
+        description = escape(content['data'] or "Unknown").replace(
+            "\n", Markup("<br>"))
+        msg += Markup(" changed the group description to:<br>") + description
     elif content["action_type"] == 28:
         try:
-            old = content['old_jid'].split('@')[0]
-            new = content['new_jid'].split('@')[0]
+            old = escape(content['old_jid'].split('@')[0])
+            new = escape(content['new_jid'].split('@')[0])
         except (AttributeError, IndexError):
             return None
         else:
-            msg = f"{old} changed their number to {new}"
+            msg = old + Markup(" changed their number to ") + new
     elif content["action_type"] == 46:
         return  # Voice message in PM??? Seems no need to handle.
     elif content["action_type"] == 47:
-        msg = "The contact is an official business account"
+        msg = Markup("The contact is an official business account")
     elif content["action_type"] == 50:
-        msg = "The contact's account type changed from business to standard"
+        msg = Markup(
+            "The contact's account type changed from business to standard")
     elif content["action_type"] == 56:
-        msg = "Messgae timer was enabled/updated/disabled"
+        msg = Markup("Messgae timer was enabled/updated/disabled")
     elif content["action_type"] == 57:
         if msg != "You":
-            msg = f"The security code between you and {msg} changed"
+            msg = Markup("The security code between you and ") + \
+                msg + Markup(" changed")
         else:
-            msg = "The security code in this chat changed"
+            msg = Markup("The security code in this chat changed")
     elif content["action_type"] == 58:
-        msg = "You blocked/unblocked this contact"
+        msg = Markup("You blocked/unblocked this contact")
     elif content["action_type"] == 67:
         return  # (PM) this contact use secure service from Facebook???
     elif content["action_type"] == 69:
@@ -726,7 +869,7 @@ def determine_metadata(content: sqlite3.Row, init_msg: Optional[str]) -> Optiona
     return msg
 
 
-def get_status_location(output_folder: str, offline_static: str) -> str:
+def get_status_location(output_folder: str, offline_static: str | None) -> str:
     """
     Gets the location of the W3.CSS file, either from web or local storage.
 
@@ -740,17 +883,55 @@ def get_status_location(output_folder: str, offline_static: str) -> str:
     w3css = "https://www.w3schools.com/w3css/4/w3.css"
     if not offline_static:
         return w3css
-    import urllib.request
     static_folder = os.path.join(output_folder, offline_static)
     if not os.path.isdir(static_folder):
         os.mkdir(static_folder)
     w3css_path = os.path.join(static_folder, "w3.css")
     if not os.path.isfile(w3css_path):
-        with urllib.request.urlopen(w3css) as resp:
-            with open(w3css_path, "wb") as f:
-                f.write(resp.read())
+        content = _download(w3css)
+        with open(w3css_path, "wb") as f:
+            f.write(content)
     w3css = os.path.join(offline_static, "w3.css")
     return w3css
+
+
+def get_tailwind_location(
+    output_folder: str,
+    offline_static: str | None,
+    embed_css: bool = False,
+) -> str:
+    """Gets the Tailwind script URL, local path, or verified inline source."""
+    def verify_checksum(content: bytes) -> None:
+        checksum = (
+            "sha512-"
+            + base64.b64encode(hashlib.sha512(content).digest()).decode("ascii")
+        )
+        if not hmac.compare_digest(checksum, _TAILWIND_SHA512):
+            raise ValueError(f"Tailwind CSS checksum mismatch for {_TAILWIND_URL}")
+
+    if not embed_css and not offline_static:
+        return _TAILWIND_URL
+
+    if embed_css:
+        content = _download(_TAILWIND_URL)
+        verify_checksum(content)
+        return Markup(f"<script>{content.decode('utf-8')}</script>")
+
+    static_folder = os.path.join(output_folder, offline_static)
+    if not os.path.isdir(static_folder):
+        os.mkdir(static_folder)
+    tailwind_path = os.path.join(static_folder, "tailwindcss.js")
+    downloaded = not os.path.isfile(tailwind_path)
+    if downloaded:
+        content = _download(_TAILWIND_URL)
+    else:
+        with open(tailwind_path, "rb") as f:
+            content = f.read()
+    verify_checksum(content)
+    if downloaded:
+        with open(tailwind_path, "wb") as f:
+            f.write(content)
+    return os.path.join(offline_static, "tailwindcss.js")
 
 
 def check_jid_map(db: sqlite3.Connection) -> bool:
@@ -764,7 +945,8 @@ def check_jid_map(db: sqlite3.Connection) -> bool:
         bool: True if the jid_map table exists, False otherwise.
     """
     cursor = db.cursor()
-    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='jid_map'")
+    cursor.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='jid_map'")
     return cursor.fetchone() is not None
 
 
@@ -784,6 +966,7 @@ def get_jid_map_join(jid_map_exists: bool) -> str:
                 LEFT JOIN jid lid_group
                     ON jid_map_group.jid_row_id = lid_group._id"""
 
+
 def get_jid_map_selection(jid_map_exists: bool) -> tuple:
     """
     Returns the SQL selection statements for jid_map table.
@@ -795,7 +978,7 @@ def get_jid_map_selection(jid_map_exists: bool) -> tuple:
             "COALESCE(lid_global.raw_string, jid_global.raw_string)",
             "COALESCE(lid_group.raw_string, jid_group.raw_string)"
         )
-        
+
 
 def get_transcription_selection(db: sqlite3.Connection) -> str:
     """
@@ -816,12 +999,33 @@ def get_transcription_selection(db: sqlite3.Connection) -> str:
         return "NULL AS transcription_text"
 
 
-def setup_template(template: Optional[str], no_avatar: bool, experimental: bool = False) -> jinja2.Template:
+def get_media_caption_selection(db: sqlite3.Connection) -> str:
+    """
+    Returns the SQL selection statement for the media caption based on the database schema.
+
+    On the new schema, documents keep their caption in message_media.media_caption.
+
+    Args:
+        db (sqlite3.Connection): The SQLite database connection.
+    Returns:
+        str: The SQL selection statement for the media caption.
+    """
+    cursor = db.cursor()
+    cursor.execute("PRAGMA table_info(message_media)")
+    columns = [row[1] for row in cursor.fetchall()]
+
+    if "media_caption" in columns:
+        return "message_media.media_caption AS media_caption"
+    else:
+        return "NULL AS media_caption"
+
+
+def setup_template(template: str | None, no_avatar: bool, experimental: bool = False) -> jinja2.Template:
     """
     Sets up the Jinja2 template environment and loads the template.
 
     Args:
-        template (Optional[str]): Path to custom template file. If None, uses default template.
+        template (str | None): Path to custom template file. If None, uses default template.
         no_avatar (bool): Whether to disable avatar display in the template.
         experimental (bool, optional): Whether to use experimental template features. Defaults to False.
 
@@ -848,7 +1052,7 @@ def setup_template(template: Optional[str], no_avatar: bool, experimental: bool 
 APPLE_TIME = 978307200
 
 
-def safe_name(text: Union[str, bytes]) -> str:
+def safe_name(text: str | bytes) -> str:
     """
     Sanitize the input text and generates a safe file name.
     This function serves a similar purpose to slugify() from
@@ -858,7 +1062,7 @@ def safe_name(text: Union[str, bytes]) -> str:
     As the project (MIT).
 
     Args:
-        text (str|bytes): The string to be sanitized.
+        text (str | bytes): The string to be sanitized.
 
     Returns:
         str: The sanitized string with only alphanumerics, underscores, or hyphens.
@@ -868,11 +1072,12 @@ def safe_name(text: Union[str, bytes]) -> str:
     elif not isinstance(text, str):
         raise TypeError("value must be a string or bytes")
     normalized_text = unicodedata.normalize("NFKC", text)
-    safe_chars = [char for char in normalized_text if char.isalnum() or char in "-_ ."]
+    safe_chars = [char for char in normalized_text if char.isalnum()
+                  or char in "-_ ."]
     return "-".join(''.join(safe_chars).split())
 
 
-def get_from_string(msg: Dict, chat_id: str) -> str:
+def get_from_string(msg: dict, chat_id: str) -> str:
     """Return the number or name for the sender"""
     if msg["from_me"]:
         return "Me"
@@ -893,11 +1098,12 @@ def get_chat_type(chat_id: str) -> str:
         return "status_broadcast"
     elif chat_id.endswith("@broadcast"):
         return "broadcast_channel"
-    logging.warning(f"Unknown chat type for {chat_id}, defaulting to private_group")
+    logging.warning(
+        f"Unknown chat type for {chat_id}, defaulting to private_group")
     return "private_group"
 
 
-def get_from_id(msg: Dict, chat_id: str) -> str:
+def get_from_id(msg: dict, chat_id: str) -> str:
     """Return the user id for the sender"""
     if msg["from_me"]:
         return "user00000"
@@ -906,7 +1112,7 @@ def get_from_id(msg: Dict, chat_id: str) -> str:
     return f"user{chat_id}"
 
 
-def get_reply_id(data: Dict, reply_key: int) -> Optional[int]:
+def get_reply_id(data: dict, reply_key: int) -> int | None:
     """Get the id of the message corresponding to the reply"""
     if not reply_key:
         return None
@@ -916,9 +1122,9 @@ def get_reply_id(data: Dict, reply_key: int) -> Optional[int]:
     return None
 
 
-def telegram_json_format(jik: str, data: Dict, timezone_offset) -> Dict:
+def telegram_json_format(jik: str, data: dict, timezone_offset) -> dict:
     """Convert the data to the Telegram export format"""
-    timing = Timing(timezone_offset or CURRENT_TZ_OFFSET)
+    timing = Timing(timezone_offset or None)
     try:
         chat_id = int(''.join([c for c in jik if c.isdigit()]))
     except ValueError:
@@ -928,10 +1134,10 @@ def telegram_json_format(jik: str, data: Dict, timezone_offset) -> Dict:
         "name": data["name"] if data["name"] else jik,
         "type": get_chat_type(jik),
         "id": chat_id,
-        "messages": [ {
+        "messages": [{
             "id": int(msgId),
             "type": "message",
-            "date": timing.format_timestamp(msg["timestamp"], "%Y-%m-%dT%H:%M:%S"),
+            "date": timing.format_timestamp(msg["timestamp"], "%Y-%m-%dT%H:%M:%S") or "1970-01-01T00:00:00",
             "date_unixtime": int(msg["timestamp"]),
             "from": get_from_string(msg, chat_id),
             "from_id": get_from_id(msg, chat_id),
@@ -942,10 +1148,10 @@ def telegram_json_format(jik: str, data: Dict, timezone_offset) -> Dict:
                     # TODO this will lose formatting and different types
                     "type": "plain",
                     "text": msg["data"],
-                    }
-                ],
-            }
-        for msgId, msg in data["messages"].items()]
+                }
+            ],
+        }
+            for msgId, msg in data["messages"].items()]
     }
     # remove empty messages and replies
     for msg_id, msg in enumerate(json_obj["messages"]):
@@ -953,6 +1159,80 @@ def telegram_json_format(jik: str, data: Dict, timezone_offset) -> Dict:
             del json_obj["messages"][msg_id]["reply_to_message_id"]
     json_obj["messages"] = [m for m in json_obj["messages"] if m["text"]]
     return json_obj
+
+
+# The characters a phone number label needs: digits, the plus sign for
+# country codes and the hyphen as a digit group separator.
+_PHONE_NUMBER_CHARS = set("+-0123456789")
+
+# Decorative separators that iOS may add when formatting a phone number
+# label but that carry no meaning (spaces, parentheses, dots, slashes).
+_PHONE_DECORATION_CHARS = set(" ()./")
+
+# The characters a label may consist of to be considered phone-like.
+# Labels containing anything else (e.g. contact names) are left untouched.
+_PHONE_LABEL_CHARS = _PHONE_NUMBER_CHARS | _PHONE_DECORATION_CHARS
+
+
+def _is_phone_dash(char):
+    """Check whether a character is a dash (Unicode category "Pd")."""
+    return unicodedata.category(char) == "Pd"
+
+
+def normalize_phone_label(label):
+    """Reduce a phone-number label to a bare phone number.
+
+    The same contact may be labeled differently across backups: iOS
+    sometimes wraps phone-number labels in Unicode bidi/isolating control
+    characters and formats them with Unicode spaces and dashes (e.g.
+    "\u202a+1\u00a0(202)\u00a0555\u20110123\u202c" for "+1 (202) 555-0123"),
+    which breaks exact sender matching even though the WhatsApp ID is
+    unchanged. A label that consists only of phone-number characters is
+    therefore reduced to what a phone number actually needs (digits, "+"
+    and "-"): Unicode compatibility variants are folded to their ASCII
+    counterparts, invisible control characters are dropped and decorative
+    separators are removed. Labels that are not phone-like (e.g. contact
+    names) and empty labels are returned unchanged.
+
+    Args:
+        label (str | None): The label to normalize.
+
+    Returns:
+        str | None: The bare phone number, or the original label if it
+        is empty or not phone-like.
+    """
+    if not label:
+        return label
+
+    # Fold Unicode compatibility variants to their ASCII counterparts
+    # (e.g. "\u00a0" -> " ", fullwidth digits -> digits). Note that dash
+    # variants such as "\u2011" only fold to another dash ("\u2010"), so
+    # they are folded through their Unicode category ("Pd") below.
+    normalized = unicodedata.normalize("NFKC", label)
+
+    # Drop invisible control characters (e.g. bidi markers): a phone
+    # number label is carried by its visible characters alone.
+    visible = [char for char in normalized if char.isprintable()]
+
+    # Only a label made up entirely of phone-number characters is
+    # normalized; anything else (e.g. a contact name) is preserved.
+    is_phone_like = (
+        any(char.isdigit() for char in visible)
+        and all(
+            char in _PHONE_LABEL_CHARS or _is_phone_dash(char)
+            for char in visible
+        )
+    )
+    if not is_phone_like:
+        return label
+
+    # Keep only the characters a phone number actually needs: dashes
+    # become the ASCII hyphen, the decorative separators are dropped.
+    return "".join(
+        "-" if _is_phone_dash(char) else char
+        for char in visible
+        if char in _PHONE_NUMBER_CHARS or _is_phone_dash(char)
+    )
 
 
 class WhatsAppIdentifier(StrEnum):

@@ -8,7 +8,7 @@ import getpass
 from sys import exit, platform as osname
 import sys
 from tqdm import tqdm
-from Whatsapp_Chat_Exporter.utility import WhatsAppIdentifier, convert_time_unit
+from Whatsapp_Chat_Exporter.utility import WhatsAppIdentifier, convert_time_unit, sanitize_path_join
 from Whatsapp_Chat_Exporter.bplist import BPListReader
 try:
     from iphone_backup_decrypt import EncryptedBackup, RelativePath
@@ -18,6 +18,32 @@ else:
     support_encrypted = True
 
 
+def _remove_path(path: str) -> None:
+    """Remove a file, symlink (including broken ones), or directory if present."""
+    if os.path.islink(path) or not os.path.isdir(path):
+        if os.path.islink(path) or os.path.exists(path):
+            os.unlink(path)
+    else:
+        shutil.rmtree(path)
+
+
+def _ensure_clean_directory(dir_path: str, root_dir: str) -> None:
+    """Create dir_path, removing any non-directory blockers in its ancestor chain."""
+    abs_dir = os.path.abspath(dir_path)
+    abs_root = os.path.abspath(root_dir)
+
+    if os.path.commonpath([abs_dir, abs_root]) != abs_root:
+        raise ValueError(f"Destination {dir_path} escapes root {root_dir}")
+
+    rel = os.path.relpath(abs_dir, abs_root)
+    current = abs_root
+    if rel != ".":
+        for part in rel.split(os.sep):
+            current = os.path.join(current, part)
+            if os.path.islink(current) or (os.path.exists(current) and not os.path.isdir(current)):
+                _remove_path(current)
+
+    os.makedirs(abs_dir, exist_ok=True)
 
 
 class BackupExtractor:
@@ -73,9 +99,9 @@ class BackupExtractor:
         """
         if not support_encrypted:
             logging.error("You don't have the dependencies to handle encrypted backup."
-                         "Read more on how to deal with encrypted backup:"
-                         "https://github.com/KnugiHK/Whatsapp-Chat-Exporter/blob/main/README.md#usage"
-                         )
+                          "Read more on how to deal with encrypted backup:"
+                          "https://github.com/KnugiHK/Whatsapp-Chat-Exporter/blob/main/README.md#usage"
+                          )
             return
 
         logging.info(f"Encryption detected on the backup!")
@@ -100,40 +126,52 @@ class BackupExtractor:
             check_same_thread=False,
             decrypt_chunk_size=self.decrypt_chunk_size,
         )
+        if not self.backup.test_decryption():
+            logging.error("Failed to decrypt backup: incorrect password?")
+            exit(7)
         logging.info(f"iOS backup is opened successfully")
-        logging.info("Decrypting WhatsApp database...", extra={"clear": True})
+        logging.info("Decrypting WhatsApp database...")
         try:
-            self.backup.extract_file(
-                relative_path=RelativePath.WHATSAPP_MESSAGES,
-                domain_like=self.identifiers.DOMAIN,
-                output_filename=self.identifiers.MESSAGE,
-            )
-            self.backup.extract_file(
-                relative_path=RelativePath.WHATSAPP_CONTACTS,
-                domain_like=self.identifiers.DOMAIN,
-                output_filename=self.identifiers.CONTACT,
-            )
-            self.backup.extract_file(
-                relative_path=RelativePath.WHATSAPP_CALLS,
-                domain_like=self.identifiers.DOMAIN,
-                output_filename=self.identifiers.CALL,
-            )
+            try:
+                self.backup.extract_file(
+                    relative_path=RelativePath.WHATSAPP_MESSAGES,
+                    domain_like=self.identifiers.DOMAIN,
+                    output_filename=self.identifiers.MESSAGE,
+                )
+            except FileNotFoundError:
+                logging.error(
+                    "Essential WhatsApp files are missing from the iOS backup. "
+                    "Perhapse you enabled end-to-end encryption for the backup? "
+                    "See https://wts.knugi.dev/docs.html?dest=iose2e"
+                )
+                exit(6)
+            try:
+                self.backup.extract_file(
+                    relative_path=RelativePath.WHATSAPP_CONTACTS,
+                    domain_like=self.identifiers.DOMAIN,
+                    output_filename=self.identifiers.CONTACT,
+                )
+            except FileNotFoundError:
+                logging.warning(f"Contact database not found. Skipping...")
+            try:
+                self.backup.extract_file(
+                    relative_path=RelativePath.WHATSAPP_CALLS,
+                    domain_like=self.identifiers.DOMAIN,
+                    output_filename=self.identifiers.CALL,
+                )
+            except FileNotFoundError:
+                logging.warning(f"Call database not found. Skipping...")
         except ValueError:
             logging.error("Failed to decrypt backup: incorrect password?")
             exit(7)
-        except FileNotFoundError:
-            logging.error(
-                "Essential WhatsApp files are missing from the iOS backup. "
-                "Perhapse you enabled end-to-end encryption for the backup? "
-                "See https://wts.knugi.dev/docs.html?dest=iose2e"
-            )
-            exit(6)
         else:
             logging.info(f"WhatsApp database decrypted successfully")
 
     def _extract_decrypted_files(self):
         """Extract all WhatsApp files after decryption"""
-        pbar = tqdm(desc="Decrypting and extracting files", unit="file", leave=False)
+        pbar = tqdm(desc="Decrypting and extracting files",
+                    unit="file", leave=False)
+
         def extract_progress_handler(file_id, domain, relative_path, n, total_files):
             if pbar.total is None:
                 pbar.total = total_files
@@ -149,7 +187,8 @@ class BackupExtractor:
         )
         total_time = pbar.format_dict['elapsed']
         pbar.close()
-        logging.info(f"All required files are decrypted and extracted in {convert_time_unit(total_time)}")
+        logging.info(
+            f"All required files are decrypted and extracted in {convert_time_unit(total_time)}")
 
     def _extract_unencrypted_backup(self):
         """
@@ -162,9 +201,12 @@ class BackupExtractor:
         """
         Copies the WhatsApp message, contact, and call databases to the working directory.
         """
-        wts_db_path = os.path.join(self.base_dir, self.identifiers.MESSAGE[:2], self.identifiers.MESSAGE)
-        contact_db_path = os.path.join(self.base_dir, self.identifiers.CONTACT[:2], self.identifiers.CONTACT)
-        call_db_path = os.path.join(self.base_dir, self.identifiers.CALL[:2], self.identifiers.CALL)
+        wts_db_path = os.path.join(
+            self.base_dir, self.identifiers.MESSAGE[:2], self.identifiers.MESSAGE)
+        contact_db_path = os.path.join(
+            self.base_dir, self.identifiers.CONTACT[:2], self.identifiers.CONTACT)
+        call_db_path = os.path.join(
+            self.base_dir, self.identifiers.CALL[:2], self.identifiers.CALL)
 
         if not os.path.isfile(wts_db_path):
             if self.identifiers is WhatsAppIdentifier:
@@ -209,27 +251,35 @@ class BackupExtractor:
                 ORDER BY relativePath
                 """
             )
-            if not os.path.isdir(_wts_id):
-                os.mkdir(_wts_id)
+
+            if not os.path.isdir(_wts_id) or os.path.islink(_wts_id):
+                _remove_path(_wts_id)
+            os.makedirs(_wts_id, exist_ok=True)
+            resolved_base_dir = os.path.realpath(_wts_id)
 
             with tqdm(total=total_row_number, desc="Extracting WhatsApp files", unit="file", leave=False) as pbar:
                 while (row := c.fetchone()) is not None:
                     if not row["relativePath"]:  # Skip empty relative paths
                         continue
 
-                    destination = os.path.join(_wts_id, row["relativePath"])
+                    destination = sanitize_path_join(resolved_base_dir, row["relativePath"])
+                    if destination is None:
+                        logging.warning(
+                            f"Skipping file with invalid path: {row['relativePath']}")
+                        pbar.update(1)
+                        continue
                     hashes = row["fileID"]
                     folder = hashes[:2]
                     flags = row["flags"]
 
                     if flags == 2:  # Directory
-                        try:
-                            os.makedirs(destination, exist_ok=True)
-                        except FileExistsError:
-                            # A file is at this path: leave it, as
-                            # os.mkdir did.
-                            pass
+                        _ensure_clean_directory(destination, root_dir=_wts_id)
                     elif flags == 1:  # File
+                        parent = os.path.dirname(destination)
+                        if parent:
+                            _ensure_clean_directory(parent, root_dir=_wts_id)
+                        if os.path.isdir(destination) or os.path.islink(destination):
+                            _remove_path(destination)
                         shutil.copyfile(os.path.join(self.base_dir, folder, hashes), destination)
                         metadata = BPListReader(row["metadata"]).parse()
                         _creation = metadata["$objects"][1]["Birth"]
@@ -237,7 +287,8 @@ class BackupExtractor:
                         os.utime(destination, (modification, modification))
                     pbar.update(1)
             total_time = pbar.format_dict['elapsed']
-            logging.info(f"Extracted {total_row_number} WhatsApp files in {convert_time_unit(total_time)}")
+            logging.info(
+                f"Extracted {total_row_number} WhatsApp files in {convert_time_unit(total_time)}")
 
 
 def extract_media(base_dir, identifiers, decrypt_chunk_size):

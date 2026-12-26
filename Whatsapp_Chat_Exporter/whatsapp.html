@@ -3,24 +3,20 @@
     <head>
         <title>Whatsapp - {{ name }}</title> 
         <meta charset="UTF-8">
-        <script src="https://cdn.tailwindcss.com"></script>
-        <script>
-            tailwind.config = {
-                theme: {
-                    extend: {
-                        colors: {
-                            whatsapp: {
-                                light: '#e7ffdb',
-                                DEFAULT: '#25D366',
-                                dark: '#075E54',
-                                chat: '#efeae2',
-                                'chat-light': '#f0f2f5',
-                            }
-                        }
-                    }
-                }
+        {% if embed_css %}
+        {{ tailwindcss }}
+        {% else %}
+        <script src="{{ tailwindcss }}"></script>
+        {% endif %}
+        <style type="text/tailwindcss">
+            @theme {
+                --color-whatsapp-light: #e7ffdb;
+                --color-whatsapp: #25D366;
+                --color-whatsapp-dark: #075E54;
+                --color-whatsapp-chat: #efeae2;
+                --color-whatsapp-chat-light: #f0f2f5;
             }
-        </script>
+        </style>
         <style>
         body, html {
             height: 100%;
@@ -246,6 +242,11 @@
             font-weight: bold;
             font-style: normal;
         }
+        .date-separator {
+            position: sticky;
+            top: 0;
+            z-index: 10;
+        }
         </style>
         <script>
             function search(event) {
@@ -286,12 +287,12 @@
                             </button> -->
                         <!-- <span class="arrow-left"></span> -->
                         {% if previous %}
-                        <a href="./{{ previous }}" target="_self">
+                        <a href="{{ previous }}" target="_self" class="no-base">
                             <span class="arrow-left"></span>
                         </a>
                         {% endif %}
                         {% if next %}
-                        <a href="./{{ next }}" target="_self">
+                        <a href="{{ next }}" target="_self" class="no-base">
                             <span class="arrow-right"></span>
                         </a>
                         {% endif %}
@@ -311,7 +312,7 @@
                     {% set last = {'last': 946688461.001} %}
                     {% for msg in msgs -%}
                         {% if determine_day(last.last, msg.timestamp) is not none  %}
-                            <div class="flex justify-center">
+                            <div class="flex justify-center date-separator">
                                 <div class="bg-[#e1f2fb] rounded-lg px-2 py-1 text-xs text-[#54656f]">
                                     {{ determine_day(last.last, msg.timestamp) }}
                                 </div>
@@ -355,7 +356,7 @@
                                                     {% endif %}
                                                 </p>
                                             </div>
-                                            {% set replied_msg = msgs | selectattr('key_id', 'equalto', msg.reply) | first %}
+                                            {% set replied_msg = msg_map(msg.reply) %}
                                             {% if replied_msg and replied_msg.media == true %}
                                             <div class="flex-shrink-0">
                                                 {% if "image/" in replied_msg.mime %}
@@ -381,14 +382,29 @@
                                 </a>
                                 {% endif %}
                                 <p class="text-[#111b21] text-sm message-text">
-                                    {% if msg.meta == true or msg.media == false and msg.data is none %}     
+                                    {% if msg.poll %}
+                                        <div class="mb-1">
+                                            <p class="font-semibold text-sm mb-2">📊 {{ msg.poll.question }}</p>
+                                            {% for option in msg.poll.options %}
+                                            <div class="mb-1.5">
+                                                <div class="flex justify-between text-xs mb-0.5">
+                                                    <span>{{ option.text }}</span>
+                                                    <span class="text-[#667781] ml-2">{{ option.vote_count }}</span>
+                                                </div>
+                                                <div class="w-full bg-gray-200 rounded-full h-1.5">
+                                                    <div class="bg-whatsapp rounded-full h-1.5" style="width: {{ option.vote_pct }}%"></div>
+                                                </div>
+                                                {% if option.voters %}
+                                                <p class="text-[10px] text-[#667781] mt-0.5">{{ option.voters | join(', ') }}</p>
+                                                {% endif %}
+                                            </div>
+                                            {% endfor %}
+                                            <p class="text-[10px] text-[#667781] mt-1 border-t border-gray-200 pt-1">{{ msg.poll.total_voters }} vote{{ 's' if msg.poll.total_voters != 1 else '' }}</p>
+                                        </div>
+                                    {% elif msg.meta == true or msg.media == false and msg.data is none %}     
                                         <div class="flex justify-center mb-2">
                                             <div class="bg-[#FFF3C5] rounded-lg px-3 py-2 text-sm text-[#856404] flex items-center">
-                                                {% if msg.safe %}
-                                                    {{ msg.data | safe or 'Not supported WhatsApp internal message' }}
-                                                {% else %}
-                                                    {{ msg.data or 'Not supported WhatsApp internal message' }}
-                                                {% endif %}
+                                                {{ msg.data or 'Not supported WhatsApp internal message' }}
                                             </div>
                                         </div>
                                         {% if msg.caption is not none %}
@@ -423,7 +439,7 @@
                                         {% endif %}
                                     {% endif %}
                                 </p>
-                                <p class="text-[10px] text-[#667781] text-right mt-1">{{ msg.time }}
+                                <p class="text-[10px] text-[#667781] text-right mt-1">{% if msg.edited %}Edited {% endif %}{{ msg.time }}
                                     <span class="status-indicator{% if msg.read_timestamp %} read{% endif %}">
                                         {% if msg.received_timestamp %}
                                         ✓✓
@@ -461,7 +477,7 @@
                                                     {% endif %}
                                                 </p>
                                             </div>
-                                            {% set replied_msg = msgs | selectattr('key_id', 'equalto', msg.reply) | first %}
+                                            {% set replied_msg = msg_map(msg.reply) %}
                                             {% if replied_msg and replied_msg.media == true %}
                                             <div class="flex-shrink-0">
                                                 {% if "image/" in replied_msg.mime %}
@@ -487,14 +503,29 @@
                                 </a>
                                 {% endif %}
                                 <p class="text-[#111b21] text-sm">
-                                    {% if msg.meta == true or msg.media == false and msg.data is none %}
+                                    {% if msg.poll %}
+                                        <div class="mb-1">
+                                            <p class="font-semibold text-sm mb-2">📊 {{ msg.poll.question }}</p>
+                                            {% for option in msg.poll.options %}
+                                            <div class="mb-1.5">
+                                                <div class="flex justify-between text-xs mb-0.5">
+                                                    <span>{{ option.text }}</span>
+                                                    <span class="text-[#667781] ml-2">{{ option.vote_count }}</span>
+                                                </div>
+                                                <div class="w-full bg-gray-200 rounded-full h-1.5">
+                                                    <div class="bg-whatsapp rounded-full h-1.5" style="width: {{ option.vote_pct }}%"></div>
+                                                </div>
+                                                {% if option.voters %}
+                                                <p class="text-[10px] text-[#667781] mt-0.5">{{ option.voters | join(', ') }}</p>
+                                                {% endif %}
+                                            </div>
+                                            {% endfor %}
+                                            <p class="text-[10px] text-[#667781] mt-1 border-t border-gray-200 pt-1">{{ msg.poll.total_voters }} vote{{ 's' if msg.poll.total_voters != 1 else '' }}</p>
+                                        </div>
+                                    {% elif msg.meta == true or msg.media == false and msg.data is none %}
                                         <div class="flex justify-center mb-2">
                                             <div class="bg-[#FFF3C5] rounded-lg px-3 py-2 text-sm text-[#856404] flex items-center">
-                                                {% if msg.safe %}
-                                                    {{ msg.data | safe or 'Not supported WhatsApp internal message' }}
-                                                {% else %}
-                                                    {{ msg.data or 'Not supported WhatsApp internal message' }}
-                                                {% endif %}
+                                                {{ msg.data or 'Not supported WhatsApp internal message' }}
                                             </div>
                                         </div>
                                         {% if msg.caption is not none %}
@@ -536,7 +567,7 @@
                                         {% endif %}
                                     </span>
                                     <span class="flex-grow min-w-[4px]"></span>
-                                    <span class="flex-shrink-0">{{ msg.time }}</span>
+                                    <span class="flex-shrink-0">{% if msg.edited %}Edited {% endif %}{{ msg.time }}</span>
                                     </div>
                                 {% if msg.reactions %}
                                 <div class="flex flex-wrap gap-1 mt-1 justify-start absolute -bottom-3 -left-2">
@@ -604,8 +635,8 @@
     };
 
     // Event listeners
-    searchButton.addEventListener('click', showSearch);
-    closeMainSearch.addEventListener('click', hideSearch);
+    searchButton?.addEventListener('click', showSearch);
+    closeMainSearch?.addEventListener('click', hideSearch);
 
     // Handle ESC key
     document.addEventListener('keydown', (event) => {
@@ -643,15 +674,12 @@
     });
     </script>
     <script>   
-    // Prevent the <base> tag from affecting links with the class "no-base"
+    // Rewrite the href to prevent the <base> tag from affecting links with any .no-base elements
     document.querySelectorAll('.no-base').forEach(link => {
-        link.addEventListener('click', function(event) {
-        const href = this.getAttribute('href');
-        if (href.startsWith('#')) {
-            window.location.hash = href;
-            event.preventDefault();
+        const originalHref = link.getAttribute('href');
+        if (originalHref && document.baseURI !== document.URL) {
+            link.setAttribute('href', new URL(originalHref, document.URL).href);
         }
-        });
     });
     </script>
 </html>

@@ -8,15 +8,17 @@
 > - An internal `@lid` id is written as bare digits, which read like a phone number.
 > - A group chat has no list of its members. (The fork now writes one: `members`.)
 >
-> **What the fork changes.** It adds fields to the JSON, and carries two fixes until the original has them. The HTML output and the command line stay as they are upstream.
+> **What the fork changes.** It adds fields to the JSON. The HTML output and the command line stay as they are upstream.
 >
 > **The rules of the fork.**
 >
 > 1. Each change is also sent to the original as a pull request. The fork is the original plus those pull requests, and it shrinks each time one is merged.
-> 2. `main` starts from the original's `main` (the code of release 0.13.0) and follows it.
+> 2. `main` starts from the original's release 0.14.0 and follows it. Where the original fixes what the fork fixed, the original's fix replaces the fork's.
 > 3. Message Crate downloads a release of this fork, pinned by checksum. When the original has everything Message Crate needs, Message Crate goes back to the original and this fork is archived.
 >
-> So far the fork adds `sender_jid` (the phone id behind an `@lid` id), `sender_lid`, `sender_contact_name` (the sender's name in the owner's address book) and `sender_push_name` (the name the sender gave their own WhatsApp profile) to each message in the JSON, `members` to each group chat (one entry per member, with `jid`, `lid`, `contact_name`, `push_name`, `active` and `admin`), and fixes crypt14 decryption at the known offsets and iOS quoted replies whose parent id is not 20 bytes. Each message also gains `full_key_id`, the whole id the backup stores. On iPhone `key_id` is its first 17 characters. Each reply gains `reply_key_id`, the whole id of the quoted message. Each message also gains `reaction_details`, one entry per reaction with its `emoji`, `from_me`, the reactor's `jid` and `lid` (as `sender_jid` and `sender_lid`) and `timestamp`, on iPhone as well as Android; `reactions` stays as it is. A group action, such as a member joining or leaving or the group being renamed, gains `group_action`, its text, and `group_action_jid`, the id of the member the text names. The licence is MIT, as in the original; see [LICENSE](LICENSE).
+> So far the fork adds `sender_jid` (the phone id behind an `@lid` id), `sender_lid`, `sender_contact_name` (the sender's name in the owner's address book) and `sender_push_name` (the name the sender gave their own WhatsApp profile) to each message in the JSON, `members` to each group chat (one entry per member, with `jid`, `lid`, `contact_name`, `push_name`, `active` and `admin`). Each message also gains `reaction_details`, one entry per reaction with its `emoji`, `from_me`, the reactor's `jid` and `lid` (as `sender_jid` and `sender_lid`) and `timestamp`, on iPhone as well as Android; `reactions` stays as it is. A group action, such as a member joining or leaving or the group being renamed, gains `group_action`, its text, and `group_action_jid`, the id of the member the text names. The licence is MIT, as in the original; see [LICENSE](LICENSE).
+>
+> Release 0.14.0 of the original took over four things the fork once carried: crypt14 decryption at the known offsets, iOS quoted replies whose parent id is not 20 bytes, nested media folders in an iPhone backup, and the whole message id. On iPhone `key_id` is now the whole id and `reply` the whole id of the quoted message, so the fork's `full_key_id` and `reply_key_id` are gone.
 
 # Whatsapp-Chat-Exporter
 [![Latest in PyPI](https://img.shields.io/pypi/v/whatsapp-chat-exporter?label=Latest%20in%20PyPI)](https://pypi.org/project/whatsapp-chat-exporter/)
@@ -29,7 +31,7 @@ A customizable Android and iOS/iPadOS Whatsapp database parser that will give yo
 > [!TIP]
 > If you plan to uninstall WhatsApp or delete your WhatsApp account, please make a backup of your WhatsApp database. You may want to use this exporter again on the same database in the future as the exporter develops.
 
-If you would like to support this project, all you need to do is to contribute or share this project! If you think otherwise and want to make a donation, please refer to the [Donation Guide](https://blog.knugi.com/DONATE.html).
+If you would like to support this project, all you need to do is to contribute or share this project! If you think otherwise and want to make a donation, please refer to the [Donation Guide](https://blog.knugi.com/DONATE).
 
 To contribute, see the [Contributing Guidelines](https://github.com/KnugiHK/WhatsApp-Chat-Exporter/blob/main/CONTRIBUTING.md).
 
@@ -174,17 +176,18 @@ Invoke the wtsexporter with --help option will show you all options available.
 > wtsexporter --help
 usage: wtsexporter [-h] [--debug] [-a] [-i] [-e EXPORTED] [-w WA] [-m MEDIA] [-b BACKUP] [-d DB]
                    [-k [KEY]] [--call-db [CALL_DB_IOS]] [--wab WAB] [-o OUTPUT] [-j [JSON]]
-                   [--txt [TEXT_FORMAT]] [--no-html] [--size [SIZE]] [--no-reply] [--avoid-encoding-json]
+                   [--txt [TEXT_FORMAT]] [--no-html] [--size [SIZE]] [--avoid-encoding-json]
                    [--pretty-print-json [PRETTY_PRINT_JSON]] [--tg] [--per-chat] [--import] [-t TEMPLATE]
-                   [--offline OFFLINE] [--no-avatar] [--old-theme] [--headline HEADLINE] [-c]
-                   [--create-separated-media] [--time-offset {-12 to 14}] [--date DATE]
-                   [--date-format FORMAT] [--include [phone number ...]] [--exclude [phone number ...]]
-                   [--dont-filter-empty] [--enrich-from-vcards ENRICH_FROM_VCARDS]
-                   [--default-country-code DEFAULT_COUNTRY_CODE] [--incremental-merge]
-                   [--source-dir SOURCE_DIR] [--target-dir TARGET_DIR] [-s] [--check-update]
-                   [--check-update-pre] [--assume-first-as-me] [--business]
+                   [--offline OFFLINE] [--embed-css] [--no-avatar] [--old-theme] [--headline HEADLINE] [-c]
+                   [--create-separated-media] [--embed-exif] [--rename-media] [--time-offset {-12 to 14}]
+                   [--date DATE] [--date-format FORMAT] [--include [phone number ...]]
+                   [--exclude [phone number ...]] [--dont-filter-empty]
+                   [--enrich-from-vcards ENRICH_FROM_VCARDS] [--default-country-code DEFAULT_COUNTRY_CODE]
+                   [--incremental-merge] [--source-dir SOURCE_DIR] [--target-dir TARGET_DIR] [-s]
+                   [--check-update] [--check-update-pre] [--assume-first-as-me] [--business]
                    [--decrypt-chunk-size DECRYPT_CHUNK_SIZE]
-                   [--max-bruteforce-worker MAX_BRUTEFORCE_WORKER] [--no-banner] [--fix-dot-files]
+                   [--max-bruteforce-worker MAX_BRUTEFORCE_WORKER] [--licenses] [--no-banner]
+                   [--fix-dot-files]
 
 A customizable Android and iOS/iPadOS WhatsApp database parser that will give you the history of your
 WhatsApp conversations in HTML and JSON. Android Backup Crypt12, Crypt14 and Crypt15 supported.
@@ -203,10 +206,9 @@ Input Files:
   -w, --wa WA           Path to contact database (default: wa.db/ContactsV2.sqlite)
   -m, --media MEDIA     Path to WhatsApp media folder (default: WhatsApp)
   -b, --backup BACKUP   Path to Android (must be used together with -k)/iOS WhatsApp backup
-  -d, --db DB           Path to database file (default:
-                        msgstore.db/7c7fba66680ef796b916b067077cc246adacf01d)
-  -k, --key [KEY]       Path to key file. If this option is set for crypt15 backup but nothing is
-                        specified, you will be prompted to enter the key.
+  -d, --db DB           Path to database file (default: msgstore.db/7c7fba66680ef796b916b067077cc246adacf01d)
+  -k, --key [KEY]       Path to key file. If this option is set for crypt15 backup but nothing is specified,
+                        you will be prompted to enter the key.
   --call-db [CALL_DB_IOS]
                         Path to call database (default: 1b432994e958845fffe8e2f190f26d1511534088) iOS only
   --wab, --wa-backup WAB
@@ -220,15 +222,13 @@ Output Options:
   --no-html             Do not output html files
   --size, --output-size, --split [SIZE]
                         Maximum (rough) size of a single output file in bytes, 0 for auto
-  --no-reply            Do not process replies (iOS only) (default: handle replies)
 
 JSON Options:
   --avoid-encoding-json
                         Don't encode non-ascii characters in the output JSON files
   --pretty-print-json [PRETTY_PRINT_JSON]
                         Pretty print the output JSON.
-  --tg, --telegram      Output the JSON in a format compatible with Telegram export (implies json-per-
-                        chat)
+  --tg, --telegram      Output the JSON in a format compatible with Telegram export (implies --per-chat)
   --per-chat            Output the JSON file per chat
   --import              Import JSON file and convert to HTML output
 
@@ -236,8 +236,9 @@ HTML Options:
   -t, --template TEMPLATE
                         Path to custom HTML template
   --offline OFFLINE     Relative path to offline static files
+  --embed-css           Embed the Tailwind runtime directly in each HTML file
   --no-avatar           Do not render avatar in HTML output
-  --old-theme           Use the old Telegram-alike theme
+  --old-theme           Use the old Telegram-alike theme (Deprecated)
   --headline HEADLINE   The custom headline for the HTML output. Use '??' as a placeholder for the chat
                         name
 
@@ -246,9 +247,13 @@ Media Handling:
   --create-separated-media
                         Create a copy of the media seperated per chat in <MEDIA>/separated/ directory
 
+Media Timestamp Options:
+  --embed-exif          Embed message timestamp in EXIF data of media files (requires piexif/Pillow)
+  --rename-media        Rename media files with timestamp prefix (YYYY-MM-DD_HH-MM-SS_filename)
+
 Filtering Options:
   --time-offset {-12 to 14}
-                        Offset in hours (-12 to 14) for time displayed in the output
+                        Offset in hours (-12 to 14) for time displayed in the output. Defaults to the local time zone
   --date DATE           The date filter in specific format (inclusive)
   --date-format FORMAT  The date format for the date filter
   --include [phone number ...]
@@ -291,11 +296,12 @@ Miscellaneous:
                         speed.
   --max-bruteforce-worker MAX_BRUTEFORCE_WORKER
                         Specify the maximum number of worker for bruteforce decryption.
+  --licenses            Print the bundled third-party license notices (Nuitka standalone binary only)
   --no-banner           Do not show the banner
   --fix-dot-files       Fix files with a dot at the end of their name (allowing the outputs be stored in
                         FAT filesystems)
 
-WhatsApp Chat Exporter: 0.13.0 Licensed with MIT. See https://wts.knugi.dev/docs?dest=osl for all open
+WhatsApp Chat Exporter: 0.14.0 Licensed with MIT. See https://wts.knugi.dev/docs?dest=osl for all open
 source licenses.
 ```
 
@@ -328,7 +334,7 @@ This project officially supports all non-EOL (End-of-Life) versions of Python. O
 
 This is a MIT licensed project.
 
-The Telegram Desktop's export is the reference for whatsapp.html in this repo.
+The Telegram Desktop's export is the reference for `whatsapp_old.html` in this repo.
 
 `bplist.py` was released by Vladimir "Farcaller" Pouzanov under MIT license.
 

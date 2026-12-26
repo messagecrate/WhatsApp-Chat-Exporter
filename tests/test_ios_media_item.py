@@ -51,9 +51,8 @@ def app_group(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("local_path, data", [
     (LOCAL_PATH, "Message/" + LOCAL_PATH),
-    # Upstream writes the leading slash as a double slash in "data". The
-    # fork changes existing JSON values only on purpose, so it is pinned.
-    ("/" + LOCAL_PATH, "Message//" + LOCAL_PATH),
+    # Upstream drops the leading slash since 0.14.0, so both shapes give one value.
+    ("/" + LOCAL_PATH, "Message/" + LOCAL_PATH),
 ])
 def test_media_found_for_both_path_shapes(app_group, local_path, data):
     message = run_media_item(local_path)
