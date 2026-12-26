@@ -166,12 +166,12 @@ def ios_album_db(rows, blobs):
     db = sqlite3.connect(":memory:")
     db.execute("CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY, ZCONTACTJID VARCHAR)")
     db.execute("CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY, ZCHATSESSION INTEGER, ZMESSAGEINFO INTEGER,"
-               " ZMESSAGETYPE INTEGER, ZSORT FLOAT, ZISFROMME INTEGER, ZGROUPMEMBER INTEGER)")
+               " ZMESSAGETYPE INTEGER, ZSORT FLOAT, ZISFROMME INTEGER, ZGROUPMEMBER INTEGER, ZSTANZAID VARCHAR)")
     db.execute("CREATE TABLE ZWAMESSAGEINFO (Z_PK INTEGER PRIMARY KEY, ZMESSAGE INTEGER, ZRECEIPTINFO BLOB)")
     db.execute("INSERT INTO ZWACHATSESSION VALUES (1, ?)", (GROUP,))
     for pk, message_type, sort, from_me, group_member in rows:
-        db.execute("INSERT INTO ZWAMESSAGE VALUES (?, 1, ?, ?, ?, ?, ?)",
-                   (pk, pk if pk in blobs else None, message_type, sort, from_me, group_member))
+        db.execute("INSERT INTO ZWAMESSAGE VALUES (?, 1, ?, ?, ?, ?, ?, ?)",
+                   (pk, pk if pk in blobs else None, message_type, sort, from_me, group_member, f"ID{pk}"))
         if pk in blobs:
             db.execute("INSERT INTO ZWAMESSAGEINFO VALUES (?, ?, ?)", (pk, pk, blobs[pk]))
     return db
@@ -186,6 +186,17 @@ def ios_album_reactions(rows, blobs, exported=None):
         chat.add_message(pk, new_message())
     ios_handler._add_reactions(ios_album_db(rows, blobs), data, IdentityResolver())
     return {pk: chat.get_message(pk).reaction_details for pk in exported}
+
+
+def ios_album_id_db(rows):
+    """One chat. `rows` are (pk, type, sort, from_me, group_member, stanza id)."""
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY, ZCHATSESSION INTEGER, ZMESSAGETYPE INTEGER,"
+               " ZSORT FLOAT, ZISFROMME INTEGER, ZGROUPMEMBER INTEGER, ZSTANZAID VARCHAR)")
+    for pk, message_type, sort, from_me, group_member, stanza_id in rows:
+        db.execute("INSERT INTO ZWAMESSAGE VALUES (?, 1, ?, ?, ?, ?, ?)",
+                   (pk, message_type, sort, from_me, group_member, stanza_id))
+    return db
 
 
 ALBUM, IMAGE, VIDEO, TEXT = 66, 1, 2, 0
@@ -246,6 +257,23 @@ class TestIosAlbumReactions:
     def test_a_backup_without_the_sort_column_reads_reactions_as_before(self):
         [message] = ios_reactions(receipt_info(other_reaction(PHONE, THUMBS_UP)))
         assert message.reaction_details == [entry(THUMBS_UP, jid=PHONE)]
+
+
+class TestIosAlbumReplies:
+    """A reply that quotes an album names the album row's id, which no exported message has."""
+
+    def test_an_albums_id_maps_to_its_first_photos_id(self):
+        rows = [(1, IMAGE, 11.0, 0, ADA, "PHOTO1"), (2, IMAGE, 12.0, 0, ADA, "PHOTO2"), (3, ALBUM, 10.0, 0, ADA, "ALBUM")]
+        assert ios_handler._album_first_media_ids(ios_album_id_db(rows)) == {"ALBUM": "PHOTO1"}
+
+    def test_a_type_66_row_that_is_not_an_album_maps_to_nothing(self):
+        rows = [(1, ALBUM, 10.0, 0, ADA, "VOTE"), (2, TEXT, 11.0, 0, ADA, "TEXT")]
+        assert ios_handler._album_first_media_ids(ios_album_id_db(rows)) == {}
+
+    def test_a_backup_without_the_sort_column_maps_nothing(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY, ZSTANZAID VARCHAR)")
+        assert ios_handler._album_first_media_ids(db) == {}
 
 
 class TestReceiptInfoDecoding:

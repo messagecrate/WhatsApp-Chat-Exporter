@@ -352,9 +352,27 @@ def _album_first_media(db):
     Returns {album Z_PK: first media Z_PK}, empty when the backup cannot
     answer, as one without ZSORT cannot.
     """
+    return {album_pk: first_pk for album_pk, first_pk, _, _ in _album_rows(db)}
+
+
+def _album_first_media_ids(db):
+    """Map each album row's message id to the message id of the album's first photo or video.
+
+    A reply that quotes an album names the album row's id, which no exported
+    message has. See `_album_first_media` for how the first one is found.
+    """
+    return {
+        album_id: first_id
+        for _, _, album_id, first_id in _album_rows(db)
+        if album_id and first_id
+    }
+
+
+def _album_rows(db):
+    """(album Z_PK, first media Z_PK, album ZSTANZAID, first media ZSTANZAID) for each album."""
     try:
         rows = db.execute("""
-            SELECT album.Z_PK, first.Z_PK
+            SELECT album.Z_PK, first.Z_PK, album.ZSTANZAID, first.ZSTANZAID
             FROM ZWAMESSAGE AS album
                 INNER JOIN ZWAMESSAGE AS first
                     ON first.Z_PK = (
@@ -371,8 +389,8 @@ def _album_first_media(db):
                 AND first.ZGROUPMEMBER IS album.ZGROUPMEMBER
         """).fetchall()
     except sqlite3.Error:
-        return {}
-    return {album_pk: first_pk for album_pk, first_pk in rows}
+        return []
+    return rows
 
 
 def _add_reactions(db, data, identity_resolver):
@@ -607,6 +625,10 @@ def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, 
         if title and title != stanza_id:
             message_map[title] = entry
 
+    # A reply that quotes an album quotes the album's first photo or video.
+    for album_id, first_id in _album_first_media_ids(db).items():
+        message_map[album_id] = message_map.get(first_id, (first_id, None))
+
     # Process each message
     with tqdm(total=total_row_number, desc="Processing messages", unit="msg", leave=False) as pbar:
         while (content := c.fetchone()) is not None:
@@ -770,6 +792,9 @@ GROUP_EVENT_RENAMED = 1
 GROUP_EVENT_JOINED = 2
 GROUP_EVENT_LEFT = 3
 GROUP_EVENT_PICTURE_CHANGED = 4
+GROUP_EVENT_GROUPS_ADDED_TO_COMMUNITY = 51
+
+UNSUPPORTED_INTERNAL_MESSAGE = "Unsupported WhatsApp internal message."
 
 
 def _member_display_name(identity, data):
@@ -817,6 +842,8 @@ def _row_group_action(content, data, identity_resolver):
         except json.JSONDecodeError:
             return None, None
         subject = metadata.get("subject") if isinstance(metadata, dict) else None
+        if event_type == GROUP_EVENT_GROUPS_ADDED_TO_COMMUNITY and isinstance(metadata, dict):
+            return _groups_added_to_community(metadata, from_me, data, identity_resolver)
         if not isinstance(subject, str) or not subject:
             return None, None
         if from_me:
@@ -831,6 +858,50 @@ def _row_group_action(content, data, identity_resolver):
     if event_type == GROUP_EVENT_RENAMED:
         return f"{actor} changed the group name to {ztext}.", actor_jid
     return None, None
+
+
+def _groups_added_to_community(metadata, from_me, data, identity_resolver):
+    """The text of a "groups added to the community" action and the id of the member who added them.
+
+    The row is in the community's own chat. Its JSON has `author`, the member
+    who added the groups, and `linked_groups`, one entry per group with its
+    `subject`. A group with no name stored is counted and not named.
+    """
+    author = metadata.get("author")
+    if from_me:
+        who, author_jid = "You", None
+    elif isinstance(author, str) and author:
+        identity = identity_resolver.resolve(author)
+        who, author_jid = _member_display_name(identity, data) or "Someone", identity.jid
+    else:
+        who, author_jid = "Someone", None
+
+    groups = metadata.get("linked_groups")
+    groups = groups if isinstance(groups, list) else [groups]
+    names = [
+        group["subject"] for group in groups
+        if isinstance(group, dict) and isinstance(group.get("subject"), str) and group["subject"]
+    ]
+    if len(groups) == 1 and names:
+        return f'{who} added the group "{names[0]}" to the community.', author_jid
+    if len(groups) == 1:
+        return f"{who} added a group to the community.", author_jid
+    listed = ", ".join(f'"{name}"' for name in names)
+    if listed:
+        return f"{who} added {len(groups)} groups to the community: {listed}.", author_jid
+    return f"{who} added {len(groups)} groups to the community.", author_jid
+
+
+def _is_json_without_subject(ztext):
+    """True for a JSON action that names no new group name, which upstream words as a rename to "None"."""
+    if not (ztext.startswith("{") and ztext.endswith("}")):
+        return False
+    try:
+        metadata = json.loads(ztext)
+    except json.JSONDecodeError:
+        return False
+    subject = metadata.get("subject") if isinstance(metadata, dict) else None
+    return not isinstance(subject, str) or not subject
 
 
 def _parse_group_action(ztext, data):
@@ -867,7 +938,7 @@ def _parse_group_action(ztext, data):
     elif ztext == "admin_add":
         return f"The administrator has restricted participant additions to admins only."
     else:
-        return "Unsupported WhatsApp internal message."
+        return UNSUPPORTED_INTERNAL_MESSAGE
 
 
 def process_metadata_message(message, content, is_group_message, data, identity_resolver):
@@ -876,12 +947,19 @@ def process_metadata_message(message, content, is_group_message, data, identity_
     `message.data` is what the HTML shows, as upstream writes it. The group
     action's own text goes to `group_action`, and the id of the member it names
     to `group_action_jid`.
+
+    One case leaves upstream's text: a JSON action that carries no new group
+    name, which upstream words "... changed the group name to None." Such an
+    action is not a rename, so `message.data` is the fork's `group_action`
+    where it has one and the text of an internal message where it has none.
     """
     if is_group_message:
         message.group_action, message.group_action_jid = _row_group_action(content, data, identity_resolver)
         # Group
         if content["ZTEXT"] is not None:
             message.data = _parse_group_action(content["ZTEXT"], data)
+            if _is_json_without_subject(content["ZTEXT"]):
+                message.data = message.group_action or UNSUPPORTED_INTERNAL_MESSAGE
             message.meta = True
             return False
         else:
