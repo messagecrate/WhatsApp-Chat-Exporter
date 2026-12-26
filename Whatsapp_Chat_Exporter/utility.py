@@ -999,6 +999,45 @@ def get_transcription_selection(db: sqlite3.Connection) -> str:
         return "NULL AS transcription_text"
 
 
+def recorded_file_size(row, column: str) -> int | None:
+    """
+    Returns the size in bytes that a media row records for its file.
+
+    The size is what WhatsApp stored with the message, so it is known for a file
+    that is missing from the backup.
+
+    Args:
+        row: The media row, a sqlite3.Row or a mapping.
+        column (str): The column that holds the size.
+    Returns:
+        int | None: The size, or None when the row has no such column, no value,
+            or a value that is not a whole number above zero.
+    """
+    try:
+        size = row[column]
+    except (KeyError, IndexError):
+        return None
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        return None
+    return size
+
+
+def get_media_file_size_selection(cursor: sqlite3.Cursor) -> str:
+    """
+    Returns the SQL selection statement for an Android media file's size.
+
+    Args:
+        cursor (sqlite3.Cursor): A cursor on the SQLite database.
+    Returns:
+        str: message_media.file_size, or NULL where the table has no such column.
+    """
+    cursor.execute("PRAGMA table_info(message_media)")
+    columns = [row[1] for row in cursor.fetchall()]
+    if "file_size" in columns:
+        return "message_media.file_size AS file_size"
+    return "NULL AS file_size"
+
+
 def get_media_caption_selection(db: sqlite3.Connection) -> str:
     """
     Returns the SQL selection statement for the media caption based on the database schema.

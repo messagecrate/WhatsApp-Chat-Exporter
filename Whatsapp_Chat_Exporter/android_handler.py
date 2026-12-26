@@ -27,6 +27,7 @@ from Whatsapp_Chat_Exporter.utility import (
 )
 from Whatsapp_Chat_Exporter.utility import warn_about_large_html_files, _date_from_timestamp, sanitize_path_join
 from Whatsapp_Chat_Exporter.utility import get_chat_condition, safe_name, bytes_to_readable, determine_metadata
+from Whatsapp_Chat_Exporter.utility import get_media_file_size_selection, recorded_file_size
 from Whatsapp_Chat_Exporter.media_timestamp import process_media_with_timestamp
 
 
@@ -1005,6 +1006,7 @@ def _get_media_cursor_legacy(cursor, filter_empty, filter_date, filter_chat):
     exclude_filter = get_chat_condition(
         filter_chat[1], False, ["messages.key_remote_jid", "remote_resource"], "jid", "android")
 
+    file_size = get_media_file_size_selection(cursor)
     cursor.execute(f"""SELECT messages.key_remote_jid,
                         message_row_id,
                         file_path,
@@ -1012,7 +1014,8 @@ def _get_media_cursor_legacy(cursor, filter_empty, filter_date, filter_chat):
                         mime_type,
                         media_key,
                         file_hash,
-                        thumbnail
+                        thumbnail,
+                        {file_size}
                  FROM message_media
                     INNER JOIN messages
                         ON message_media.message_row_id = messages._id
@@ -1041,6 +1044,7 @@ def _get_media_cursor_new(cursor, filter_empty, filter_date, filter_chat):
     exclude_filter = get_chat_condition(
         filter_chat[1], False, ["key_remote_jid", "group_sender_jid"], "jid", "android")
 
+    file_size = get_media_file_size_selection(cursor)
     cursor.execute(f"""SELECT COALESCE(lid_global.raw_string, jid.raw_string) as key_remote_jid,
                     message_row_id,
                     file_path,
@@ -1049,6 +1053,7 @@ def _get_media_cursor_new(cursor, filter_empty, filter_date, filter_chat):
                     media_key,
                     file_hash,
                     thumbnail,
+                    {file_size},
                     COALESCE(lid_group.raw_string, jid_group.raw_string) as group_sender_jid
                 FROM message_media
                     INNER JOIN message
@@ -1156,6 +1161,8 @@ def _process_single_media(data, content, media_folder, mime, separate_media, fix
         message.meta = True
     # "media" above marks a missing file for rendering; keep the recorded type for JSON consumers
     message.original_mime = content["mime_type"]
+    # The recorded size too, since a missing file has none to measure
+    message.file_size = recorded_file_size(content, "file_size")
 
     # Handle thumbnail
     if content["thumbnail"] is not None:

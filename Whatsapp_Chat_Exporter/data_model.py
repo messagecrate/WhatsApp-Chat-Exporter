@@ -427,6 +427,9 @@ class Message:
         self.thumb = None  # Android specific
         # Android specific: MIME type recorded by WhatsApp, kept when the file is missing
         self.original_mime = None
+        # The size in bytes WhatsApp recorded for the media file, kept when the file is missing.
+        # None on a message with no media, and where the backup records no size.
+        self.file_size = None
         self.sticker = False
         self.reactions = {}
         # One entry per reaction: emoji, from_me, the reactor's jid and lid, timestamp.

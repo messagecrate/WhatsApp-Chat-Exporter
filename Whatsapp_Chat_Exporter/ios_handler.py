@@ -21,6 +21,7 @@ from Whatsapp_Chat_Exporter.identity import (
 )
 from Whatsapp_Chat_Exporter.utility import APPLE_TIME, get_chat_condition, Device, normalize_phone_label
 from Whatsapp_Chat_Exporter.utility import bytes_to_readable, convert_time_unit, safe_name, _to_html_media_path
+from Whatsapp_Chat_Exporter.utility import recorded_file_size
 from Whatsapp_Chat_Exporter.poll import decode_poll_from_receipt_blob, decode_protobuf_fields
 from Whatsapp_Chat_Exporter.media_timestamp import process_media_with_timestamp
 
@@ -144,6 +145,7 @@ _OPTIONAL_COLUMN_FIELDS = {
     ("ZWAGROUPMEMBER", "ZISACTIVE"): "the members' active is left null",
     ("ZWAGROUPMEMBER", "ZISADMIN"): "the members' admin is left null",
     ("ZWAMESSAGE", "ZGROUPEVENTTYPE"): "group_action is set only from the text of an action",
+    ("ZWAMEDIAITEM", "ZFILESIZE"): "file_size is left null",
 }
 
 
@@ -892,7 +894,8 @@ def media(db, data, media_folder, filter_date, filter_chat, filter_empty, separa
             ZMEDIAURL,
             ZVCARDSTRING,
             ZMEDIAKEY,
-            ZTITLE
+            ZTITLE,
+            {_optional_columns(db, "ZWAMEDIAITEM", "ZFILESIZE")}
         FROM ZWAMEDIAITEM
             INNER JOIN ZWAMESSAGE
                 ON ZWAMEDIAITEM.ZMESSAGE = ZWAMESSAGE.Z_PK
@@ -990,6 +993,9 @@ def process_media_item(content, data, media_folder, mime, separate_media, fix_do
     # Add caption if available
     if content["ZTITLE"] is not None:
         message.caption = content["ZTITLE"]
+
+    # The size WhatsApp recorded, since a missing file has none to measure
+    message.file_size = recorded_file_size(content, "ZFILESIZE")
 
 
 def vcard(db, data, media_folder, filter_date, filter_chat, filter_empty):
