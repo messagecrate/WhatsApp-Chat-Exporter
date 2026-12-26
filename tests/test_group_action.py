@@ -33,6 +33,14 @@ def ios_row(**overrides):
     return row
 
 
+def community_event(linked_groups, author=ACTOR):
+    """The ZTEXT of a "groups added to the community" row, as an iPhone backup stores it."""
+    return json.dumps({
+        "author": author, "subject": None, "linked_groups": linked_groups,
+        "parent_group_jid": "120363000000000000@g.us", "parent_group_name": "Parents", "reason": 0,
+    })
+
+
 def named(jid, name, device=Device.IOS):
     data = ChatCollection()
     data.add_chat(jid, ChatStore(device, name))
@@ -60,10 +68,51 @@ class TestIosGroupAction:
         assert message.group_action_jid == ACTOR
 
     def test_a_json_action_without_a_subject_is_not_called_a_rename(self):
-        text = json.dumps({"author": LID, "subject": None, "parent_group_name": "Parents"})
-        resolver = IdentityResolver(lid_to_phone={LID: ACTOR})
-        message, _ = ios(ios_row(ZTEXT=text, ZMEMBERJID=LID, ZGROUPEVENTTYPE=51), resolver=resolver)
+        text = json.dumps({"author": None, "is_tappable": True, "parent_group_name": "Parents"})
+        message, invalid = ios(ios_row(ZTEXT=text, ZGROUPEVENTTYPE=27))
+        assert not invalid
         assert message.group_action is None
+        assert message.group_action_jid is None
+        assert message.data == "Unsupported WhatsApp internal message."
+        assert message.meta
+
+    def test_a_group_added_to_the_community_names_who_added_it_and_the_group(self):
+        text = community_event([{"groupJID": "120363000000000001@g.us", "subject": "Book club"}])
+        message, _ = ios(ios_row(ZTEXT=text, ZGROUPEVENTTYPE=51), named(ACTOR, "Friend"))
+        assert message.group_action == 'Friend added the group "Book club" to the community.'
+        assert message.group_action_jid == ACTOR
+        assert message.data == message.group_action
+        assert message.meta
+
+    def test_several_groups_added_to_the_community_are_counted_and_named(self):
+        text = community_event([{"subject": "Book club"}, {"subject": "Hiking"}, {"subject": ""}])
+        message, _ = ios(ios_row(ZTEXT=text, ZGROUPEVENTTYPE=51), named(ACTOR, "Friend"))
+        assert message.group_action == 'Friend added 3 groups to the community: "Book club", "Hiking".'
+
+    def test_a_group_with_no_name_stored_is_added_without_one(self):
+        # One backup stores linked_groups as an object keyed by the group's id.
+        text = community_event({"120363000000000001@g.us": "x"})
+        message, _ = ios(ios_row(ZTEXT=text, ZGROUPEVENTTYPE=51), named(ACTOR, "Friend"))
+        assert message.group_action == "Friend added a group to the community."
+        assert message.group_action_jid == ACTOR
+
+    def test_a_group_added_by_an_lid_author_is_named_from_the_phone_id(self):
+        text = community_event([{"subject": "Book club"}], author=LID)
+        resolver = IdentityResolver(lid_to_phone={LID: ACTOR})
+        message, _ = ios(ios_row(ZTEXT=text, ZMEMBERJID=LID, ZGROUPEVENTTYPE=51), named(ACTOR, "Friend"), resolver)
+        assert message.group_action == 'Friend added the group "Book club" to the community.'
+        assert message.group_action_jid == ACTOR
+
+    def test_a_group_added_by_the_owner_is_you_and_has_no_id(self):
+        text = community_event([{"subject": "Book club"}])
+        message, _ = ios(ios_row(ZTEXT=text, ZISFROMME=1, ZGROUPEVENTTYPE=51))
+        assert message.group_action == 'You added the group "Book club" to the community.'
+        assert message.group_action_jid is None
+
+    def test_a_group_added_with_no_author_stored_is_by_someone(self):
+        text = community_event([{"subject": "Book club"}], author=None)
+        message, _ = ios(ios_row(ZTEXT=text, ZGROUPEVENTTYPE=51))
+        assert message.group_action == 'Someone added the group "Book club" to the community.'
         assert message.group_action_jid is None
 
     def test_a_rename_by_an_lid_author_is_named_from_the_phone_id(self):
