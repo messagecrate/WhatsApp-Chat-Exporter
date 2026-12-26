@@ -41,7 +41,7 @@ def named(jid, name, device=Device.IOS):
 
 def ios(row, data=None, resolver=None, group=True):
     message = new_message()
-    invalid = process_message_data(message, row, group, data or ChatCollection(), {}, False, resolver)
+    invalid = process_message_data(message, row, group, data or ChatCollection(), {}, resolver)
     return message, invalid
 
 
@@ -131,15 +131,19 @@ class TestIosGroupAction:
         assert message.group_action is None
         assert message.group_action_jid is None
 
-    def test_the_html_text_stays_as_upstream_main_writes_it(self):
+    def test_the_html_text_stays_as_upstream_writes_it(self):
         text = json.dumps({"author": None, "subject": "Book club"})
         message, _ = ios(ios_row(ZTEXT=text))
-        assert message.data == f"The group name changed to {text}"
+        assert message.data == "Someone changed the group name to Book club."
         assert message.meta
 
-    def test_a_number_as_text_is_still_dropped(self):
-        _, invalid = ios(ios_row(ZTEXT="12"))
-        assert invalid
+    def test_a_number_as_text_is_kept_without_a_group_action(self):
+        # Upstream keeps the row since 0.14.0, as an internal message.
+        message, invalid = ios(ios_row(ZTEXT="12"))
+        assert not invalid
+        assert message.data == "Unsupported WhatsApp internal message."
+        assert message.group_action is None
+        assert message.group_action_jid is None
 
     def test_a_message_that_is_not_a_group_action_has_neither_field(self):
         message, _ = ios(ios_row(ZMESSAGETYPE=0, ZTEXT="hello"))

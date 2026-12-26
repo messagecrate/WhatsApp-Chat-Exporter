@@ -1,6 +1,9 @@
+from __future__ import annotations
 import os
 from datetime import datetime, tzinfo, timedelta
-from typing import MutableMapping, Union, Optional, Dict, Any
+from typing import Any
+from collections.abc import MutableMapping
+from Whatsapp_Chat_Exporter.sanitizer import sanitize_except
 
 
 class Timing:
@@ -8,30 +11,35 @@ class Timing:
     Handles timestamp formatting with timezone support.
     """
 
-    def __init__(self, timezone_offset: Optional[int]) -> None:
+    def __init__(self, timezone_offset: int | float | None = None) -> None:
         """
         Initialize Timing object.
 
         Args:
-            timezone_offset (Optional[int]): Hours offset from UTC
+            timezone_offset (int | float | None): Hours offset from UTC. Defaults to None (auto-detect).
         """
-        self.timezone_offset = timezone_offset
+        self.tz = TimeZone(
+            timezone_offset) if timezone_offset is not None else None
 
-    def format_timestamp(self, timestamp: Optional[Union[int, float]], format: str) -> Optional[str]:
+    def format_timestamp(self, timestamp: int | float | None, fmt: str) -> str | None:
         """
-        Format a timestamp with the specified format string.
-
-        Args:
-            timestamp (Optional[Union[int, float]]): Unix timestamp to format
-            format (str): strftime format string
+        Format a Unix timestamp (seconds or milliseconds) using the given strftime pattern.
 
         Returns:
-            Optional[str]: Formatted timestamp string, or None if timestamp is None
+            str | None: Formatted string, or None if timestamp is None.
         """
-        if timestamp is not None:
-            timestamp = timestamp / 1000 if timestamp > 9999999999 else timestamp
-            return datetime.fromtimestamp(timestamp, TimeZone(self.timezone_offset)).strftime(format)
-        return None
+        if timestamp is None or timestamp <= 0:
+            return None
+
+        # Normalize milliseconds to seconds
+        if timestamp > 9_999_999_999:
+            timestamp /= 1000
+
+        try:
+            dt = datetime.fromtimestamp(timestamp, self.tz)
+            return dt.strftime(fmt)
+        except (OverflowError, OSError, ValueError) as err:
+            raise ValueError(f"Failed to format timestamp {timestamp!r}: {err}") from err
 
 
 class TimeZone(tzinfo):
@@ -39,20 +47,20 @@ class TimeZone(tzinfo):
     Custom timezone class with fixed offset.
     """
 
-    def __init__(self, offset: int) -> None:
+    def __init__(self, offset: int | float) -> None:
         """
         Initialize TimeZone object.
 
         Args:
-            offset (int): Hours offset from UTC
+            offset (int | float): Hours offset from UTC
         """
         self.offset = offset
 
-    def utcoffset(self, dt: Optional[datetime]) -> timedelta:
+    def utcoffset(self, dt: datetime | None) -> timedelta:
         """Get UTC offset."""
         return timedelta(hours=self.offset)
 
-    def dst(self, dt: Optional[datetime]) -> timedelta:
+    def dst(self, dt: datetime | None) -> timedelta:
         """Get DST offset (always 0)."""
         return timedelta(0)
 
@@ -65,14 +73,15 @@ class ChatCollection(MutableMapping):
 
     def __init__(self) -> None:
         """Initialize an empty chat collection."""
-        self._chats: Dict[str, ChatStore] = {}
-        self._system: Dict[str, Any] = {}
+        self._chats: dict[str, ChatStore] = {}
+        self._system: dict[str, Any] = {}
+        self.set_system("master_lookup", {})
 
-    def __getitem__(self, key: str) -> 'ChatStore':
+    def __getitem__(self, key: str) -> ChatStore:
         """Get a chat by its ID. Required for dict-like access."""
         return self._chats[key]
 
-    def __setitem__(self, key: str, value: 'ChatStore') -> None:
+    def __setitem__(self, key: str, value: ChatStore) -> None:
         """Set a chat by its ID. Required for dict-like access."""
         if not isinstance(value, ChatStore):
             raise TypeError("Value must be a ChatStore object")
@@ -90,7 +99,7 @@ class ChatCollection(MutableMapping):
         """Get number of chats. Required for dict-like access."""
         return len(self._chats)
 
-    def get_chat(self, chat_id: str) -> Optional['ChatStore']:
+    def get_chat(self, chat_id: str) -> ChatStore | None:
         """
         Get a chat by its ID.
 
@@ -98,23 +107,35 @@ class ChatCollection(MutableMapping):
             chat_id (str): The ID of the chat to retrieve
 
         Returns:
-            Optional['ChatStore']: The chat if found, None otherwise
+            ChatStore | None: The chat if found, None otherwise
         """
-        return self._chats.get(chat_id)
+        if chat_id in self._chats:
+            return self._chats[chat_id]
+        elif chat_id in self.get_system("master_lookup"):
+            return self._chats[self.get_system("master_lookup")[chat_id]]
+        else:
+            return None
 
-    def add_chat(self, chat_id: str, chat: 'ChatStore') -> None:
+    def add_chat(self, chat_id: str, chat: ChatStore, alias: str | None = None) -> ChatStore:
         """
         Add a new chat to the collection.
 
         Args:
             chat_id (str): The ID for the chat
             chat (ChatStore): The chat to add
+            alias (Optional[str]): An optional alias to associate with the chat ID
 
         Raises:
             TypeError: If chat is not a ChatStore object
         """
         if not isinstance(chat, ChatStore):
             raise TypeError("Chat must be a ChatStore object")
+        if chat_id in self._chats:
+            raise ValueError(
+                "Chat ID already exists. Use get_chat to retrieve existing chat.")
+        if alias:
+            self.get_system("master_lookup")[alias] = chat_id
+            chat.aliases.append(alias)
         self._chats[chat_id] = chat
         return self._chats[chat_id]
 
@@ -128,6 +149,34 @@ class ChatCollection(MutableMapping):
         if chat_id in self._chats:
             del self._chats[chat_id]
 
+    def add_alias(self, alias: str, chat_id: str) -> bool:
+        """
+        Add or modify an alias for a chat.
+
+        Args:
+            alias (str): The alias to add
+            chat_id (str): The ID of the chat to associate the alias with
+        """
+        if chat_id not in self._chats:
+            raise ValueError("Chat ID does not exist. Add chat first.")
+        self.get_system("master_lookup")[alias] = chat_id
+        return True
+
+    def remove_alias(self, alias: str) -> bool:
+        """
+        Remove an alias.
+
+        Args:
+            alias (str): The alias to remove
+        """
+
+        if alias in self.get_system("master_lookup"):
+            self._chats[self.get_system("master_lookup")[
+                alias]].aliases.remove(alias)
+            del self.get_system("master_lookup")[alias]
+            return True
+        return False
+
     def items(self):
         """Get chat items (id, chat) pairs."""
         return self._chats.items()
@@ -140,12 +189,12 @@ class ChatCollection(MutableMapping):
         """Get all chat IDs."""
         return self._chats.keys()
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """
         Convert the collection to a dictionary.
 
         Returns:
-            Dict[str, Any]: Dictionary representation of all chats
+            dict[str, Any]: Dictionary representation of all chats
         """
         return {chat_id: chat.to_json() for chat_id, chat in self._chats.items()}
 
@@ -160,7 +209,7 @@ class ChatCollection(MutableMapping):
             Any: The system value if found, None otherwise
         """
         return self._system.get(key)
-    
+
     def set_system(self, key: str, value: Any) -> None:
         """
         Set a system value by its key.
@@ -169,7 +218,7 @@ class ChatCollection(MutableMapping):
             key (str): The key of the system value to set
             value (Any): The value to set
         """
-        self._system[key] = value 
+        self._system[key] = value
 
 
 class ChatStore:
@@ -177,14 +226,14 @@ class ChatStore:
     Stores chat information and messages.
     """
 
-    def __init__(self, type: str, name: Optional[str] = None, media: Optional[str] = None) -> None:
+    def __init__(self, type: str, name: str | None = None, media: str | None = None) -> None:
         """
         Initialize ChatStore object.
 
         Args:
             type (str): Device type (IOS or ANDROID)
-            name (Optional[str]): Chat name
-            media (Optional[str]): Path to media folder
+            name (str | None): Chat name
+            media (str | None): Path to media folder
 
         Raises:
             TypeError: If name is not a string or None
@@ -192,7 +241,7 @@ class ChatStore:
         if name is not None and not isinstance(name, str):
             raise TypeError("Name must be a string or None")
         self.name = name
-        self._messages: Dict[str, 'Message'] = {}
+        self._messages: dict[str, 'Message'] = {}
         self.type = type
         if media is not None:
             from Whatsapp_Chat_Exporter.utility import Device
@@ -209,18 +258,19 @@ class ChatStore:
         self.status = None
         self.media_base = ""
         self.members = None
+        self.aliases = []
 
     def __len__(self) -> int:
         """Get number of chats. Required for dict-like access."""
         return len(self._messages)
 
-    def add_message(self, id: str, message: 'Message') -> None:
+    def add_message(self, id: str, message: Message) -> None:
         """Add a message to the chat store."""
         if not isinstance(message, Message):
             raise TypeError("message must be a Message object")
         self._messages[id] = message
 
-    def get_message(self, id: str) -> 'Message':
+    def get_message(self, id: str) -> Message:
         """Get a message from the chat store."""
         return self._messages.get(id)
 
@@ -229,18 +279,19 @@ class ChatStore:
         if id in self._messages:
             del self._messages[id]
 
-    def to_json(self) -> Dict[str, Any]:
+    def to_json(self) -> dict[str, Any]:
         """Convert chat store to JSON-serializable dict."""
         json_dict = {
             key: value
             for key, value in self.__dict__.items()
             if key != '_messages'
         }
-        json_dict['messages'] = {id: msg.to_json() for id, msg in self._messages.items()}
+        json_dict['messages'] = {id: msg.to_json()
+                                 for id, msg in self._messages.items()}
         return json_dict
 
     @classmethod
-    def from_json(cls, data: Dict) -> 'ChatStore':
+    def from_json(cls, data: dict) -> ChatStore:
         """Create a chat store from JSON data."""
         chat = cls(data.get("type"), data.get("name"))
         for key, value in data.items():
@@ -251,7 +302,7 @@ class ChatStore:
             chat.add_message(id, message)
         return chat
 
-    def get_last_message(self) -> 'Message':
+    def get_last_message(self) -> Message:
         """Get the most recent message in the chat."""
         return tuple(self._messages.values())[-1]
 
@@ -267,7 +318,7 @@ class ChatStore:
         """Get all message keys in the chat."""
         return self._messages.keys()
 
-    def merge_with(self, other: 'ChatStore'):
+    def merge_with(self, other: ChatStore):
         """Merge another ChatStore into this one.
 
         Args:
@@ -299,31 +350,27 @@ class Message:
     def __init__(
             self,
             *,
-            from_me: Union[bool, int],
+            from_me: bool | int,
             timestamp: int,
-            time: Union[int, float, str],
-            key_id: Union[int, str],
-            received_timestamp: int = None,
-            read_timestamp: int = None,
-            timezone_offset: Optional[Timing] = Timing(0),
-            message_type: Optional[int] = None,
-            full_key_id: Optional[str] = None
+            time: int | float | str,
+            key_id: int | str,
+            received_timestamp: int | None = None,
+            read_timestamp: int | None = None,
+            timezone_offset: Timing = Timing(0),
+            message_type: int | None = None
     ) -> None:
         """
         Initialize Message object.
 
         Args:
-            from_me (Union[bool, int]): Whether message was sent by the user
+            from_me (bool | int): Whether message was sent by the user
             timestamp (int): Message timestamp
-            time (Union[int, float, str]): Message time
-            key_id (int): Message unique identifier
-            received_timestamp (int, optional): When message was received. Defaults to None
-            read_timestamp (int, optional): When message was read. Defaults to None
-            timezone_offset (int, optional): Hours offset from UTC. Defaults to 0
-            message_type (Optional[int], optional): Type of message. Defaults to None
-            full_key_id (Optional[str], optional): The whole id the backup stores. On iPhone
-                key_id is its first 17 characters; on Android the two are equal. Defaults to
-                None, for a source that stores no id
+            time (int | float | str): Message time
+            key_id (int | str): Message unique identifier
+            received_timestamp (int | None): When message was received. Defaults to None
+            read_timestamp (int | None): When message was read. Defaults to None
+            timezone_offset (int): Hours offset from UTC. Defaults to 0
+            message_type (int | None): Type of message. Defaults to None
 
         Raises:
             TypeError: If time is not a string or number
@@ -332,7 +379,10 @@ class Message:
         self.timestamp = timestamp / 1000 if timestamp > 9999999999 else timestamp
 
         if isinstance(time, (int, float)):
-            self.time = timezone_offset.format_timestamp(self.timestamp, "%H:%M")
+            self.time = timezone_offset.format_timestamp(
+                self.timestamp, "%H:%M")
+            if self.time is None:
+                self.time = "00:00"  # Fallback for invalid timestamp
         elif isinstance(time, str):
             self.time = time
         else:
@@ -340,7 +390,6 @@ class Message:
 
         self.media = False
         self.key_id = key_id
-        self.full_key_id = full_key_id
         self.meta = False
         self.data = None
         self.sender = None
@@ -373,27 +422,25 @@ class Message:
 
         # Extra attributes
         self.reply = None
-        # The whole id of the quoted message. On iPhone reply is its first 17 characters.
-        # On Android reply and reply_key_id are equal.
-        self.reply_key_id = None
         self.quoted_data = None
         self.caption = None
         self.thumb = None  # Android specific
+        # Android specific: MIME type recorded by WhatsApp, kept when the file is missing
+        self.original_mime = None
         self.sticker = False
         self.reactions = {}
         # One entry per reaction: emoji, from_me, the reactor's jid and lid, timestamp.
         # None until the backup's reaction source has been read.
         self.reaction_details = None
+        self.poll = None
+        self.edited = False
 
-    def to_json(self) -> Dict[str, Any]:
+    def to_json(self) -> dict[str, Any]:
         """Convert message to JSON-serializable dict."""
-        return {
-            key: value
-            for key, value in self.__dict__.items()
-        }
+        return {**self.__dict__}
 
     @classmethod
-    def from_json(cls, data: Dict) -> 'Message':
+    def from_json(cls, data: dict) -> Message:
         message = cls(
             from_me=data["from_me"],
             timestamp=data["timestamp"],
@@ -401,12 +448,19 @@ class Message:
             key_id=data["key_id"],
             message_type=data.get("message_type"),
             received_timestamp=data.get("received_timestamp"),
-            read_timestamp=data.get("read_timestamp"),
-            full_key_id=data.get("full_key_id")  # null in an older export, never a guess
+            read_timestamp=data.get("read_timestamp")
         )
         added = ("from_me", "timestamp", "time", "key_id", "message_type",
-                 "received_timestamp", "read_timestamp", "full_key_id")
+                 "received_timestamp", "read_timestamp")
         for key, value in data.items():
             if hasattr(message, key) and key not in added:
                 setattr(message, key, value)
+        if message.safe and isinstance(message.data, str):
+            message.data = sanitize_except(
+                message.data,
+                tags={"br", "a"},
+                attributes={"a": {"href"}},
+                # Restricts href protocols safely
+                url_schemes={"http", "https", "mailto"},
+            )
         return message

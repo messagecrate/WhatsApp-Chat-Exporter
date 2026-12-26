@@ -68,26 +68,26 @@ class TestSenderLid:
     def test_a_mapped_lid_sender_gets_the_phone_id_and_keeps_the_lid(self):
         message = new_message()
         resolver = IdentityResolver(lid_to_phone={LID: PHONE})
-        process_message_data(message, ios_row(), True, ChatCollection(), {}, False, resolver)
+        process_message_data(message, ios_row(), True, ChatCollection(), {}, resolver)
         assert message.sender_jid == PHONE
         assert message.sender_lid == LID
         assert message.sender == "123456789012345"
 
     def test_an_unmapped_lid_sender_keeps_the_lid_in_both(self):
         message = new_message()
-        process_message_data(message, ios_row(), True, ChatCollection(), {}, False, IdentityResolver())
+        process_message_data(message, ios_row(), True, ChatCollection(), {}, IdentityResolver())
         assert message.sender_jid == LID
         assert message.sender_lid == LID
 
     def test_a_phone_sender_has_no_lid(self):
         message = new_message()
-        process_message_data(message, ios_row(ZMEMBERJID=PHONE), True, ChatCollection(), {}, False)
+        process_message_data(message, ios_row(ZMEMBERJID=PHONE), True, ChatCollection(), {})
         assert message.sender_jid == PHONE
         assert message.sender_lid is None
 
     def test_no_lid_without_a_group_member(self):
         message = new_message()
-        process_message_data(message, ios_row(ZMEMBERJID=None), True, ChatCollection(), {}, False)
+        process_message_data(message, ios_row(ZMEMBERJID=None), True, ChatCollection(), {})
         assert message.sender_jid is None
         assert message.sender_lid is None
 
@@ -119,38 +119,38 @@ class TestSenderNames:
     def test_contact_name_comes_from_the_resolver(self):
         message = new_message()
         resolver = IdentityResolver(contact_names={PHONE: "Ana Example"})
-        process_message_data(message, ios_row(ZMEMBERJID=PHONE), True, ChatCollection(), {}, False, resolver)
+        process_message_data(message, ios_row(ZMEMBERJID=PHONE), True, ChatCollection(), {}, resolver)
         assert message.sender_contact_name == "Ana Example"
 
     def test_contact_name_is_found_by_the_mapped_phone_id(self):
         message = new_message()
         resolver = IdentityResolver(lid_to_phone={LID: PHONE}, contact_names={PHONE: "Ana Example"})
-        process_message_data(message, ios_row(), True, ChatCollection(), {}, False, resolver)
+        process_message_data(message, ios_row(), True, ChatCollection(), {}, resolver)
         assert message.sender_contact_name == "Ana Example"
 
     def test_a_name_in_the_row_is_not_read(self):
         message = new_message()
         row = ios_row(ZMEMBERJID=PHONE, ZCONTACTNAME="Ana Example", ZFIRSTNAME="Ana")
-        process_message_data(message, row, True, ChatCollection(), {}, False, IdentityResolver())
+        process_message_data(message, row, True, ChatCollection(), {}, IdentityResolver())
         assert message.sender_contact_name is None
 
     def test_push_name_is_found_by_the_stored_lid(self):
         message = new_message()
         resolver = IdentityResolver(lid_to_phone={LID: PHONE}, push_names={LID: "ana"})
-        process_message_data(message, ios_row(), True, ChatCollection(), {}, False, resolver)
+        process_message_data(message, ios_row(), True, ChatCollection(), {}, resolver)
         assert message.sender_push_name == "ana"
         assert message.sender_contact_name is None
 
     def test_push_name_is_found_by_the_mapped_phone_id(self):
         message = new_message()
         resolver = IdentityResolver(lid_to_phone={LID: PHONE}, push_names={PHONE: "ana"})
-        process_message_data(message, ios_row(), True, ChatCollection(), {}, False, resolver)
+        process_message_data(message, ios_row(), True, ChatCollection(), {}, resolver)
         assert message.sender_push_name == "ana"
 
     def test_no_names_without_a_group_member(self):
         message = new_message()
         resolver = IdentityResolver(push_names={PHONE: "ana"})
-        process_message_data(message, ios_row(ZMEMBERJID=None), True, ChatCollection(), {}, False, resolver)
+        process_message_data(message, ios_row(ZMEMBERJID=None), True, ChatCollection(), {}, resolver)
         assert message.sender_contact_name is None
         assert message.sender_push_name is None
 
@@ -289,7 +289,7 @@ class TestNamesWhenOnePersonHasALidRowAndAPhoneRow:
         resolver = _build_identity_resolver(db, str(tmp_path))
         message = new_message()
         row = ios_row(ZMEMBERJID=stored_jid)
-        process_message_data(message, row, True, ChatCollection(), {}, False, resolver)
+        process_message_data(message, row, True, ChatCollection(), {}, resolver)
         assert message.sender_contact_name == "Ana Example"
 
 
@@ -297,13 +297,13 @@ class TestNamesOnlyOnReceivedGroupMessages:
     def test_a_sent_group_message_has_no_names(self):
         message = new_message()
         resolver = IdentityResolver(contact_names={LID: "Ana"}, push_names={LID: "ana"})
-        process_message_data(message, ios_row(ZISFROMME=1), True, ChatCollection(), {}, False, resolver)
+        process_message_data(message, ios_row(ZISFROMME=1), True, ChatCollection(), {}, resolver)
         assert message.sender_contact_name is None
         assert message.sender_push_name is None
 
     def test_a_one_to_one_message_has_no_names(self):
         message = new_message()
         resolver = IdentityResolver(contact_names={LID: "Ana"}, push_names={LID: "ana"})
-        process_message_data(message, ios_row(), False, ChatCollection(), {}, False, resolver)
+        process_message_data(message, ios_row(), False, ChatCollection(), {}, resolver)
         assert message.sender_contact_name is None
         assert message.sender_push_name is None

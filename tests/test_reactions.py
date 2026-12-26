@@ -232,7 +232,7 @@ class TestAndroidReactions:
         # The message query stores an @lid chat under the phone id jid_map gives.
         message = android_reactions([(3, 0, THUMBS_UP)], jid_map=[(3, 2)], chat_jid=PHONE, chat_jid_row=3)
         assert message.reaction_details == [entry(THUMBS_UP, jid=PHONE, lid=LID)]
-        assert message.reactions == {}  # upstream's map misses this chat, as before
+        assert message.reactions == {"Chat": THUMBS_UP}  # upstream finds this chat since 0.14.0
 
     def test_the_owners_reaction_has_no_id(self):
         message = android_reactions([(None, 1, HEART)])

@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 
+import base64
 import json
 import os
 import pathlib
@@ -12,38 +13,72 @@ from typing import NamedTuple, Optional
 from tqdm import tqdm
 from pathlib import Path
 from mimetypes import MimeTypes
-from markupsafe import escape as htmle
+from markupsafe import Markup, escape
 from Whatsapp_Chat_Exporter.data_model import ChatStore, Message
 from Whatsapp_Chat_Exporter.identity import (
     NO_FILTER, IdentityResolver, assign_members, member_entry, phone_jid, reaction_entry,
     start_reaction_details
 )
-from Whatsapp_Chat_Exporter.utility import APPLE_TIME, get_chat_condition, Device
-from Whatsapp_Chat_Exporter.utility import bytes_to_readable, convert_time_unit, safe_name
-
-
+from Whatsapp_Chat_Exporter.utility import APPLE_TIME, get_chat_condition, Device, normalize_phone_label
+from Whatsapp_Chat_Exporter.utility import bytes_to_readable, convert_time_unit, safe_name, _to_html_media_path
+from Whatsapp_Chat_Exporter.poll import decode_poll_from_receipt_blob, decode_protobuf_fields
+from Whatsapp_Chat_Exporter.media_timestamp import process_media_with_timestamp
 
 
 def contacts(db, data):
-    """Process WhatsApp contacts with status information."""
+    """Process WhatsApp contacts with name and status information."""
     c = db.cursor()
-    c.execute("""SELECT count() FROM ZWAADDRESSBOOKCONTACT WHERE ZABOUTTEXT IS NOT NULL""")
+    c.execute("""SELECT count() FROM ZWAADDRESSBOOKCONTACT""")
     total_row_number = c.fetchone()[0]
-    logging.info(f"Pre-processing contacts...({total_row_number})", extra={"clear": True})
+    logging.info(
+        f"Pre-processing contacts...({total_row_number})", extra={"clear": True})
 
-    c.execute("""SELECT ZWHATSAPPID, ZABOUTTEXT FROM ZWAADDRESSBOOKCONTACT WHERE ZABOUTTEXT IS NOT NULL""")
+    # Check if expected columns exist before querying,
+    # to handle different WhatsApp versions (mainly ZLID).
+    c.execute("PRAGMA table_info(ZWAADDRESSBOOKCONTACT)")
+    column_names = [info[1] for info in c.fetchall()]
+    all_cols = ["ZWHATSAPPID", "ZLID", "ZFULLNAME", "ZABOUTTEXT"]
+    columns = [col for col in all_cols if col in column_names]
+
+    c.execute(f"""SELECT {', '.join(columns)} FROM ZWAADDRESSBOOKCONTACT""")
     with tqdm(total=total_row_number, desc="Processing contacts", unit="contact", leave=False) as pbar:
         while (content := c.fetchone()) is not None:
             zwhatsapp_id = content["ZWHATSAPPID"]
+            if zwhatsapp_id is None:
+                pbar.update(1)
+                continue
             if not zwhatsapp_id.endswith("@s.whatsapp.net"):
                 zwhatsapp_id += "@s.whatsapp.net"
 
+            lid = content["ZLID"] if "ZLID" in columns and content["ZLID"] else None
+
+            # The address book can hold several rows for one WhatsApp ID, e.g. the
+            # same number saved under more than one name. Enrich the chat that is
+            # already there instead of adding a second one for the same ID.
+            if zwhatsapp_id in data:
+                existing_chat = data.get_chat(zwhatsapp_id)
+                existing_chat.name = existing_chat.name or content["ZFULLNAME"]
+                existing_chat.status = existing_chat.status or content["ZABOUTTEXT"]
+
+                if lid and lid not in existing_chat.aliases:
+                    data.add_alias(lid, zwhatsapp_id)
+                    existing_chat.aliases.append(lid)
+
+                pbar.update(1)
+                continue
+
             current_chat = ChatStore(Device.IOS)
-            current_chat.status = content["ZABOUTTEXT"]
-            data.add_chat(zwhatsapp_id, current_chat)
+            if content["ZFULLNAME"]:
+                current_chat.name = content["ZFULLNAME"]
+            if content["ZABOUTTEXT"]:
+                current_chat.status = content["ZABOUTTEXT"]
+            # Index by WhatsApp ID, with LID as alias if available
+            data.add_chat(zwhatsapp_id, current_chat, lid)
+
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
-    logging.info(f"Pre-processed {total_row_number} contacts in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Pre-processed {total_row_number} contacts in {convert_time_unit(total_time)}")
 
 
 def process_contact_avatars(current_chat, media_folder, contact_id):
@@ -63,7 +98,8 @@ def process_contact_avatars(current_chat, media_folder, contact_id):
 
 def get_contact_name(content):
     """Determine the appropriate contact name based on push name and partner name."""
-    is_phone = content["ZPARTNERNAME"].replace("+", "").replace(" ", "").isdigit()
+    is_phone = content["ZPARTNERNAME"].replace(
+        "+", "").replace(" ", "").isdigit()
     if content["ZPUSHNAME"] is None or (content["ZPUSHNAME"] and not is_phone):
         return content["ZPARTNERNAME"]
     else:
@@ -334,7 +370,7 @@ def _add_reactions(db, data, identity_resolver):
         logging.info(f"{unreadable} receipt records could not be decoded; reaction_details is left null on their messages.")
 
 
-def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, filter_empty, no_reply):
+def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, filter_empty):
     """Process WhatsApp messages and contacts from the database."""
     c = db.cursor()
     cursor2 = db.cursor()
@@ -395,17 +431,38 @@ def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, 
 
             # Add or update chat
             if contact_id not in data:
-                current_chat = data.add_chat(contact_id, ChatStore(Device.IOS, contact_name, media_folder))
+                current_chat = data.add_chat(contact_id, ChatStore(
+                    Device.IOS, contact_name, media_folder))
             else:
                 current_chat = data.get_chat(contact_id)
-                current_chat.name = contact_name
-                current_chat.my_avatar = os.path.join(media_folder, "Media/Profile/Photo.jpg")
+                # Only overwrite name if we have a better one (not a phone number)
+                # or if there's no existing name
+                if current_chat.name is None or contact_name is not None:
+                    is_phone = contact_name.replace(
+                        "+", "").replace(" ", "").isdigit() if contact_name else True
+                    if not is_phone or current_chat.name is None:
+                        current_chat.name = contact_name
+                current_chat.my_avatar = os.path.join(
+                    media_folder, "Media/Profile/Photo.jpg")
 
             # Process avatar images
             process_contact_avatars(current_chat, media_folder, contact_id)
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
-    logging.info(f"Processed {total_row_number} contacts in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Processed {total_row_number} contacts in {convert_time_unit(total_time)}")
+
+    # Pre-load push names for JIDs not yet in data (especially @lid group members)
+    c.execute(
+        """SELECT ZJID, ZPUSHNAME FROM ZWAPROFILEPUSHNAME WHERE ZPUSHNAME IS NOT NULL""")
+    while (row := c.fetchone()) is not None:
+        jid = row["ZJID"]
+        if jid not in data:
+            push_chat = ChatStore(Device.IOS)
+            push_chat.name = row["ZPUSHNAME"]
+            data.add_chat(jid, push_chat)
+        elif data.get_chat(jid).name is None:
+            data.get_chat(jid).name = row["ZPUSHNAME"]
 
     # Get message count
     message_count_query = f"""
@@ -422,7 +479,8 @@ def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, 
     """
     c.execute(message_count_query)
     total_row_number = c.fetchone()[0]
-    logging.info(f"Processing messages...(0/{total_row_number})", extra={"clear": True})
+    logging.info(
+        f"Processing messages...(0/{total_row_number})", extra={"clear": True})
 
     # Fetch messages
     group_event_type = _optional_columns(db, "ZWAMESSAGE", "ZGROUPEVENTTYPE")
@@ -438,7 +496,8 @@ def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, 
             ZMETADATA,
             ZSTANZAID,
             ZGROUPINFO,
-            ZSENTDATE
+            ZSENTDATE,
+            ZWAMESSAGE.ZPUSHNAME
         FROM ZWAMESSAGE
             LEFT JOIN ZWAGROUPMEMBER
                 ON ZWAMESSAGE.ZGROUPMEMBER = ZWAGROUPMEMBER.Z_PK
@@ -454,16 +513,37 @@ def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, 
     """
     c.execute(messages_query)
 
-    reply_query = """SELECT ZSTANZAID,
-                        ZTEXT,
-                        ZTITLE
-                     FROM ZWAMESSAGE
-                        LEFT JOIN ZWAMEDIAITEM
-                            ON ZWAMESSAGE.Z_PK = ZWAMEDIAITEM.ZMESSAGE
-                     WHERE ZTEXT IS NOT NULL
-                        OR ZTITLE IS NOT NULL;"""
+    # Get quoted replies mapping
+    reply_query = """
+        SELECT ZWAMESSAGE.ZSTANZAID,
+               ZWAMESSAGE.ZTEXT,
+               ZWAMEDIAITEM.ZTITLE,
+               ZWAMESSAGE.ZMESSAGETYPE
+        FROM ZWAMESSAGE
+        LEFT JOIN ZWAMEDIAITEM
+            ON ZWAMESSAGE.Z_PK = ZWAMEDIAITEM.ZMESSAGE
+        WHERE ZWAMESSAGE.ZSTANZAID IS NOT NULL
+          AND (
+              (ZWAMESSAGE.ZTEXT IS NOT NULL AND ZWAMESSAGE.ZTEXT != '')
+              OR (ZWAMEDIAITEM.ZTITLE IS NOT NULL AND ZWAMEDIAITEM.ZTITLE != '')
+          );
+    """
     cursor2.execute(reply_query)
-    message_map = {row[0][:17]: row[1] or row[2] for row in cursor2.fetchall() if row[0]}
+
+    # Maps lookup_key -> (canonical_stanza_id, quoted_text)
+    message_map = {}
+
+    for stanza_id, text, title, msg_type in cursor2.fetchall():
+        # If deleted (type 14) or empty text, set text to None so it falls back to "Message deleted"
+        clean_text = text.strip() if (msg_type != 14 and text and text.strip()) else None
+        entry = (stanza_id, clean_text)
+
+        # Map primary stanza_id
+        message_map[stanza_id] = entry
+
+        # Map secondary ZTITLE reference to the exact same canonical stanza_id and text
+        if title and title != stanza_id:
+            message_map[title] = entry
 
     # Process each message
     with tqdm(total=total_row_number, desc="Processing messages", unit="msg", leave=False) as pbar:
@@ -483,7 +563,8 @@ def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, 
 
             # Process message data
             invalid = process_message_data(
-                message, content, is_group_message, data, message_map, no_reply, identity_resolver)
+                message, content, is_group_message, data, message_map, identity_resolver)
+            message.edited = _is_edited(content["ZMESSAGETYPE"], content["ZPUSHNAME"])
 
             # Add valid messages to chat
             if not invalid:
@@ -491,30 +572,69 @@ def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, 
 
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
-    logging.info(f"Processed {total_row_number} messages in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Processed {total_row_number} messages in {convert_time_unit(total_time)}")
     _add_reactions(db, data, identity_resolver)
     _add_group_members(db, data, identity_resolver, filter_chat)
 
 
 def message_from_row(content, timezone_offset):
-    """A Message for a ZWAMESSAGE row. key_id is the first 17 characters of the stanza id,
-    as upstream writes it. full_key_id is the whole stanza id."""
-    ts = APPLE_TIME + content["ZMESSAGEDATE"]
+    """A Message for a ZWAMESSAGE row. key_id is the whole stanza id."""
+    ts = _message_timestamp(content["ZMESSAGEDATE"])
     message = Message(
         from_me=content["ZISFROMME"],
         timestamp=ts,
         time=ts,
-        key_id=content["ZSTANZAID"][:17],
+        key_id=content["ZSTANZAID"],
         timezone_offset=timezone_offset,
         message_type=content["ZMESSAGETYPE"],
-        received_timestamp=APPLE_TIME + content["ZSENTDATE"] if content["ZSENTDATE"] else None,
-        read_timestamp=None,  # TODO: Add timestamp
-        full_key_id=content["ZSTANZAID"]
+        received_timestamp=_received_timestamp(content["ZSENTDATE"]),
+        read_timestamp=None  # TODO: Add timestamp
     )
     return message
 
 
-def process_message_data(message, content, is_group_message, data, message_map, no_reply,
+def _message_timestamp(message_date):
+    """Convert ZMESSAGEDATE (seconds since the Apple epoch) to a Unix timestamp.
+
+    Rows with a placeholder date before the Unix epoch are clamped to 0:
+    unlike _received_timestamp the timestamp is required, so the row stays
+    in the export and renders as 1970-01-01 00:00.
+    """
+    if message_date is None:
+        return 0
+    timestamp = APPLE_TIME + message_date
+    return timestamp if timestamp > 0 else 0
+
+
+def _received_timestamp(sent_date):
+    """Convert ZSENTDATE (seconds since the Apple epoch) to a Unix timestamp.
+
+    Returns None when the date is missing or not after the Unix epoch. Some rows
+    store a placeholder such as -978307200, which is 0 in Unix time.
+    """
+    if not sent_date:
+        return None
+    timestamp = APPLE_TIME + sent_date
+    return timestamp if timestamp > 0 else None
+
+
+def _is_edited(message_type, encoded_info):
+    """Check whether a text message was edited.
+
+    For messages, ZPUSHNAME holds base64-encoded protobuf rather than a name.
+    Field 7 marks edited text messages in the backups examined.
+    """
+    if message_type != 0 or not encoded_info:
+        return False
+    try:
+        fields = decode_protobuf_fields(base64.b64decode(encoded_info, validate=True))
+    except ValueError:
+        return False
+    return any(field == 7 and wire_type == 'bytes' for field, wire_type, _ in fields)
+
+
+def process_message_data(message, content, is_group_message, data, message_map,
                          identity_resolver=None):
     """Process and set message data from content row."""
     identity_resolver = identity_resolver or IdentityResolver()
@@ -530,7 +650,7 @@ def process_message_data(message, content, is_group_message, data, message_map, 
                 fallback = None
         else:
             fallback = None
-        message.sender = name or fallback
+        message.sender = normalize_phone_label(name or fallback)
         identity = identity_resolver.resolve(content["ZMEMBERJID"])
         message.sender_jid = identity.jid
         message.sender_lid = identity.lid
@@ -545,15 +665,31 @@ def process_message_data(message, content, is_group_message, data, message_map, 
 
     # Handle quoted replies
     metadata = content["ZMETADATA"]
-    if metadata is not None and not no_reply and len(metadata) >= 2 and metadata[0] == 0x2A:
-        # The byte after the 0x2A tag is the length of the quoted message ID,
-        # which is not always 0x14, so read it instead of assuming it.
-        quoted_msg_id_length = metadata[1]
-        quoted = metadata[2:2 + quoted_msg_id_length]
-        if len(quoted) == quoted_msg_id_length and quoted.isascii():
-            message.reply_key_id = quoted.decode("ascii")
-            message.reply = message.reply_key_id[:17]
-            message.quoted_data = message_map.get(message.reply)
+    if metadata and len(metadata) >= 2 and metadata[0] == 0x2A:
+        # The byte after the 0x2A tag is the length of the quoted message ID
+        quoted_len = metadata[1]
+        quoted_bytes = metadata[2 : 2 + quoted_len]
+
+        if len(quoted_bytes) == quoted_len:
+            raw_key = quoted_bytes.decode("utf-8", errors="ignore").strip()
+
+            lookup = message_map.get(raw_key, (raw_key, None))
+            if isinstance(lookup, tuple):
+                resolved_stanza, quoted_text = lookup
+            else:
+                resolved_stanza, quoted_text = raw_key, lookup
+
+            message.reply = resolved_stanza
+            message.quoted_data = quoted_text or "Message deleted"
+
+    # Skip poll vote update messages (type 66)
+    if content["ZMESSAGETYPE"] == 66:
+        return True  # Invalid, skip
+
+    # Handle poll messages (type 46) - will be enriched by polls() later
+    if content["ZMESSAGETYPE"] == 46:
+        message.data = "\U0001f4ca Poll"
+        return False  # Valid, populated later by polls()
 
     # Handle stickers
     if content["ZMESSAGETYPE"] == 15:
@@ -587,7 +723,7 @@ def _member_display_name(identity, data):
     return identity.jid.split('@')[0] if identity.jid else None
 
 
-def _parse_group_action(content, data, identity_resolver):
+def _row_group_action(content, data, identity_resolver):
     """The text of a group action and the resolved id of the member it names.
 
     The actor is the member the row points to, "You" when the owner acted.
@@ -635,27 +771,57 @@ def _parse_group_action(content, data, identity_resolver):
     return None, None
 
 
+def _parse_group_action(ztext, data):
+    if ztext.endswith("@lid") or ztext.endswith("@s.whatsapp.net"):
+        # This is likely a group member change action
+        # Not really sure actually
+        name = None
+        if ztext in data:
+            name = data.get_chat(ztext).name
+        if "@" in ztext:
+            fallback = ztext.split('@')[0]
+        else:
+            fallback = None
+        entity = name or fallback
+
+        return f"{entity} join the group"
+
+    elif ztext.startswith("{") and ztext.endswith("}"):
+        try:
+            metadata = json.loads(ztext)
+        except json.JSONDecodeError:
+            return ztext  # Not a JSON string, return as-is
+        entity = metadata.get('author') or 'Someone'
+        if entity != "Someone":
+            name = None
+            if entity in data:
+                name = data.get_chat(entity).name
+            if "@" in entity:
+                fallback = entity.split('@')[0]
+            else:
+                fallback = None
+            entity = name or fallback
+        return f"{entity} changed the group name to {metadata.get('subject', 'Unknown')}."
+    elif ztext == "admin_add":
+        return f"The administrator has restricted participant additions to admins only."
+    else:
+        return "Unsupported WhatsApp internal message."
+
+
 def process_metadata_message(message, content, is_group_message, data, identity_resolver):
     """Process metadata messages (action_type 6).
 
-    `message.data` is what the HTML shows and stays as upstream's main writes it.
-    The group action's own text goes to `group_action`, and the id of the member
-    it names to `group_action_jid`.
+    `message.data` is what the HTML shows, as upstream writes it. The group
+    action's own text goes to `group_action`, and the id of the member it names
+    to `group_action_jid`.
     """
     if is_group_message:
-        message.group_action, message.group_action_jid = _parse_group_action(content, data, identity_resolver)
+        message.group_action, message.group_action_jid = _row_group_action(content, data, identity_resolver)
         # Group
         if content["ZTEXT"] is not None:
-            # Changed name
-            try:
-                int(content["ZTEXT"])
-            except ValueError:
-                msg = f"The group name changed to {content['ZTEXT']}"
-                message.data = msg
-                message.meta = True
-                return False  # Valid message
-            else:
-                return True  # Invalid message
+            message.data = _parse_group_action(content["ZTEXT"], data)
+            message.meta = True
+            return False
         else:
             message.data = None
             return False
@@ -686,7 +852,8 @@ def process_message_text(message, content):
     message.data = msg
 
 
-def media(db, data, media_folder, filter_date, filter_chat, filter_empty, separate_media=False, fix_dot_files=False):
+def media(db, data, media_folder, filter_date, filter_chat, filter_empty, separate_media=False, fix_dot_files=False,
+          embed_exif=False, rename_media=False, timezone_offset=0):
     """Process media files from WhatsApp messages."""
     c = db.cursor()
 
@@ -714,7 +881,8 @@ def media(db, data, media_folder, filter_date, filter_chat, filter_empty, separa
     """
     c.execute(media_count_query)
     total_row_number = c.fetchone()[0]
-    logging.info(f"Processing media...(0/{total_row_number})", extra={"clear": True})
+    logging.info(
+        f"Processing media...(0/{total_row_number})", extra={"clear": True})
 
     # Fetch media items
     media_query = f"""
@@ -744,13 +912,16 @@ def media(db, data, media_folder, filter_date, filter_chat, filter_empty, separa
     mime = MimeTypes()
     with tqdm(total=total_row_number, desc="Processing media", unit="media", leave=False) as pbar:
         while (content := c.fetchone()) is not None:
-            process_media_item(content, data, media_folder, mime, separate_media, fix_dot_files)
+            process_media_item(content, data, media_folder, mime, separate_media, fix_dot_files,
+                               embed_exif, rename_media, timezone_offset)
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
-    logging.info(f"Processed {total_row_number} media in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Processed {total_row_number} media in {convert_time_unit(total_time)}")
 
 
-def process_media_item(content, data, media_folder, mime, separate_media, fix_dot_files=False):
+def process_media_item(content, data, media_folder, mime, separate_media, fix_dot_files=False,
+                       embed_exif=False, rename_media=False, timezone_offset=0):
     """Process a single media item."""
     file_path = f"{media_folder}/Message/{content['ZMEDIALOCALPATH']}"
     current_chat = data.get_chat(content["ZCONTACTJID"])
@@ -758,7 +929,12 @@ def process_media_item(content, data, media_folder, mime, separate_media, fix_do
     message.media = True
 
     if current_chat.media_base == "":
-        current_chat.media_base = media_folder + "/"
+        norm_base = f"{media_folder.replace(os.sep, '/').rstrip('/')}/"
+        if os.path.isabs(norm_base):
+            current_chat.media_base = f"file:///{norm_base.lstrip('/')}"
+        else:
+            current_chat.media_base = norm_base
+    
 
     if os.path.isfile(file_path):
         # Set MIME type
@@ -767,7 +943,7 @@ def process_media_item(content, data, media_folder, mime, separate_media, fix_do
             message.mime = guess if guess is not None else "application/octet-stream"
         else:
             message.mime = content["ZVCARDSTRING"]
-        
+
         if fix_dot_files and file_path.endswith("."):
             extension = mime.guess_extension(message.mime)
             if message.mime == "application/octet-stream" or not extension:
@@ -782,14 +958,29 @@ def process_media_item(content, data, media_folder, mime, separate_media, fix_do
         if separate_media:
             chat_display_name = safe_name(
                 current_chat.name or message.sender or content["ZCONTACTJID"].split('@')[0])
-            current_filename = file_path.split("/")[-1]
-            new_folder = os.path.join(media_folder, "separated", chat_display_name)
+            current_filename = os.path.basename(file_path)
+            new_folder = os.path.join(
+                media_folder, "separated", chat_display_name)
             Path(new_folder).mkdir(parents=True, exist_ok=True)
             new_path = os.path.join(new_folder, current_filename)
-            shutil.copy2(file_path, new_path)
-            message.data = '/'.join(new_path.split("/")[1:])
+            # Use timestamp processing if enabled
+            if embed_exif or rename_media:
+                final_path = process_media_with_timestamp(
+                    file_path, new_path, message.timestamp,
+                    timezone_offset, embed_exif, rename_media
+                )
+            else:
+                final_path = new_path
+                shutil.copy2(file_path, final_path)
+        elif embed_exif or rename_media:
+            # Handle in-place processing when not separating
+            final_path = process_media_with_timestamp(
+                file_path, file_path, message.timestamp,
+                timezone_offset, embed_exif, rename_media
+            )
         else:
-            message.data = '/'.join(file_path.split("/")[1:])
+            final_path = file_path
+        message.data = _to_html_media_path(final_path, media_folder)
     else:
         # Handle missing media
         message.data = "The media is missing"
@@ -836,7 +1027,8 @@ def vcard(db, data, media_folder, filter_date, filter_chat, filter_empty):
     c.execute(vcard_query)
     contents = c.fetchall()
     total_row_number = len(contents)
-    logging.info(f"Processing vCards...(0/{total_row_number})", extra={"clear": True})
+    logging.info(
+        f"Processing vCards...(0/{total_row_number})", extra={"clear": True})
 
     # Create vCards directory
     path = f'{media_folder}/Message/vCards'
@@ -845,44 +1037,88 @@ def vcard(db, data, media_folder, filter_date, filter_chat, filter_empty):
     # Process each vCard
     with tqdm(total=total_row_number, desc="Processing vCards", unit="vcard", leave=False) as pbar:
         for content in contents:
-            process_vcard_item(content, path, data)
+            process_vcard_item(content, path, data, media_folder)
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
-    logging.info(f"Processed {total_row_number} vCards in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Processed {total_row_number} vCards in {convert_time_unit(total_time)}")
 
 
-def process_vcard_item(content, path, data):
-    """Process a single vCard item."""
+def _resolve_vcard_path(path: str, base_name: str, vcard_string: str) -> str:
+    """Return a collision-free vCard file path, reusing an identical card on disk."""
+    content = vcard_string.encode("utf-8")
+    candidate = os.path.join(path, f"{base_name}.vcf")
+    suffix = 2
+    while os.path.isfile(candidate):
+        try:
+            with open(candidate, "rb") as existing_file:
+                if existing_file.read() == content:
+                    # On case-insensitive filesystems, match the actual filename on disk
+                    # so links remain valid if the export is moved to a case-sensitive host.
+                    expected_name = os.path.basename(candidate)
+                    try:
+                        entries = os.listdir(path)
+                    except OSError:
+                        entries = []
+                    if expected_name not in entries:
+                        lowered = expected_name.casefold()
+                        for entry in entries:
+                            if entry.casefold() == lowered:
+                                return os.path.join(path, entry)
+                    return candidate
+        except OSError:
+            pass
+        candidate = os.path.join(path, f"{base_name}_{suffix}.vcf")
+        suffix += 1
+    with open(candidate, "wb") as f:
+        f.write(content)
+    return candidate
+
+
+def process_vcard_item(content, path, data, media_folder):
+    """Process a single vCard item.
+
+    The links are relative to media_folder, the pages' <base href>.
+    """
     file_paths = []
-    vcard_names = content["ZVCARDNAME"].split("_$!<Name-Separator>!$_")
+    raw_names = content["ZVCARDNAME"]
+    vcard_names = (
+        raw_names.split("_$!<Name-Separator>!$_")
+        if raw_names is not None
+        else ["Undefined vCard File"]
+    )
     vcard_strings = content["ZVCARDSTRING"].split("_$!<VCard-Separator>!$_")
 
     # If this is a list of contacts
     if len(vcard_names) > len(vcard_strings):
-        vcard_names.pop(0)  # Dismiss the first element, which is the group name
+        # Dismiss the first element, which is the group name
+        vcard_names.pop(0)
 
     # Save each vCard file
     for name, vcard_string in zip(vcard_names, vcard_strings):
+        if not name:
+            name = "Undefined vCard File"
         file_name = "".join(x for x in name if x.isalnum())
         file_name = file_name.encode('utf-8')[:230].decode('utf-8', 'ignore')
-        file_path = os.path.join(path, f"{file_name}.vcf")
+        if not file_name:
+            file_name = "UndefinedvCardFile"
+        file_path = _resolve_vcard_path(path, file_name, vcard_string)
         file_paths.append(file_path)
 
-        if not os.path.isfile(file_path):
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(vcard_string)
-
-    # Create vCard summary and update message
-    vcard_summary = "This media include the following vCard file(s):<br>"
-    vcard_summary += " | ".join([f'<a href="{htmle(fp)}">{htmle(name)}</a>' for name,
-                                fp in zip(vcard_names, file_paths)])
-
-    message = data.get_chat(content["ZCONTACTJID"]).get_message(content["ZMESSAGE"])
-    message.data = vcard_summary
+    message = data.get_chat(
+        content["ZCONTACTJID"]).get_message(content["ZMESSAGE"])
+    for name, file_path in zip(vcard_names, file_paths):
+        link = Markup(f'<a href="{escape(_to_html_media_path(file_path, media_folder))}">{escape(name)}</a>')
+        if message.mime == "text/x-vcard" and message.data:
+            message.data = message.data + Markup("<br>") + link
+        else:
+            message.data = (
+                Markup("This media include the following vCard file(s):<br>")
+                + link
+            )
     message.mime = "text/x-vcard"
     message.media = True
     message.meta = True
-    message.safe = True
 
 
 def calls(db, data, timezone_offset, filter_chat):
@@ -940,19 +1176,20 @@ def calls(db, data, timezone_offset, filter_chat):
 
     # Add calls chat to data
     data.add_chat("000000000000000", chat)
-    logging.info(f"Processed {total_row_number} calls in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Processed {total_row_number} calls in {convert_time_unit(total_time)}")
 
 
 def process_call_record(content, chat, data, timezone_offset):
     """Process a single call record."""
-    ts = APPLE_TIME + int(content["ZDATE"])
+    zdate = content["ZDATE"]
+    ts = _message_timestamp(int(zdate) if zdate is not None else None)
     call = Message(
         from_me=content["ZINCOMING"] == 0,
         timestamp=ts,
         time=ts,
         key_id=content["ZCALLIDSTRING"],
-        timezone_offset=timezone_offset,
-        full_key_id=content["ZCALLIDSTRING"]
+        timezone_offset=timezone_offset
     )
 
     # Set sender info
@@ -962,7 +1199,7 @@ def process_call_record(content, chat, data, timezone_offset):
         fallback = _jid.split('@')[0]
     else:
         fallback = None
-    call.sender = name or fallback
+    call.sender = normalize_phone_label(name or fallback)
 
     # Set call metadata
     call.meta = True
@@ -970,6 +1207,191 @@ def process_call_record(content, chat, data, timezone_offset):
 
     # Add call to chat
     chat.add_message(call.key_id, call)
+
+
+def _resolve_voter_name(voter_jid, is_creator, message, data):
+    """Resolve a voter JID to a display name.
+
+    Args:
+        voter_jid (str or None): The voter's JID (often LID format like '123@lid').
+        is_creator (bool): Whether this voter is the poll creator.
+        message (Message): The poll message object.
+        data (ChatCollection): The chat data collection for name lookups.
+
+    Returns:
+        str: The resolved display name.
+    """
+    if voter_jid is None:
+        if is_creator:
+            # Field 6 in the protobuf is always the device owner's vote,
+            # not the poll message sender's vote
+            return "You"
+        return "Unknown"
+
+    # Try direct lookup in data
+    if voter_jid in data:
+        chat = data.get_chat(voter_jid)
+        if chat is not None and chat.name:
+            return chat.name
+
+    # Try with @s.whatsapp.net suffix
+    if "@" not in voter_jid:
+        jid_with_suffix = f"{voter_jid}@s.whatsapp.net"
+        if jid_with_suffix in data:
+            chat = data.get_chat(jid_with_suffix)
+            if chat is not None and chat.name:
+                return chat.name
+
+    # Fallback: strip domain part
+    if "@" in voter_jid:
+        return voter_jid.split("@")[0]
+    return voter_jid
+
+
+def polls(db, data, filter_date, filter_chat, filter_empty):
+    """Process WhatsApp poll messages (type 46) from the database.
+
+    Queries ZWAMESSAGEINFO.ZRECEIPTINFO for poll messages, decodes the
+    protobuf blobs, and enriches the corresponding Message objects with
+    structured poll data.
+
+    Args:
+        db: SQLite database connection.
+        data (ChatCollection): The chat data collection.
+        filter_date: Date filter SQL fragment or None.
+        filter_chat: Tuple of (include_filter, exclude_filter).
+        filter_empty: Whether to filter empty chats.
+    """
+    c = db.cursor()
+
+    # Build filter conditions
+    chat_filter_include = get_chat_condition(
+        filter_chat[0], True, ["ZWACHATSESSION.ZCONTACTJID", "ZMEMBERJID"], "ZGROUPINFO", "ios")
+    chat_filter_exclude = get_chat_condition(
+        filter_chat[1], False, ["ZWACHATSESSION.ZCONTACTJID", "ZMEMBERJID"], "ZGROUPINFO", "ios")
+    date_filter = f'AND ZWAMESSAGE.ZMESSAGEDATE {filter_date}' if filter_date is not None else ''
+
+    # Count poll messages
+    count_query = f"""
+        SELECT count()
+        FROM ZWAMESSAGE
+            JOIN ZWAMESSAGEINFO ON ZWAMESSAGEINFO.ZMESSAGE = ZWAMESSAGE.Z_PK
+            INNER JOIN ZWACHATSESSION
+                ON ZWAMESSAGE.ZCHATSESSION = ZWACHATSESSION.Z_PK
+            LEFT JOIN ZWAGROUPMEMBER
+                ON ZWAMESSAGE.ZGROUPMEMBER = ZWAGROUPMEMBER.Z_PK
+        WHERE ZWAMESSAGE.ZMESSAGETYPE = 46
+            AND ZWAMESSAGEINFO.ZRECEIPTINFO IS NOT NULL
+            {date_filter}
+            {chat_filter_include}
+            {chat_filter_exclude}
+    """
+    c.execute(count_query)
+    total_row_number = c.fetchone()[0]
+
+    if total_row_number == 0:
+        return
+
+    logging.info(
+        f"Processing polls...(0/{total_row_number})", extra={"clear": True})
+
+    # Fetch poll data
+    poll_query = f"""
+        SELECT ZWACHATSESSION.ZCONTACTJID,
+            ZWAMESSAGE.Z_PK AS ZMESSAGE,
+            ZWAMESSAGEINFO.ZRECEIPTINFO
+        FROM ZWAMESSAGE
+            JOIN ZWAMESSAGEINFO ON ZWAMESSAGEINFO.ZMESSAGE = ZWAMESSAGE.Z_PK
+            INNER JOIN ZWACHATSESSION
+                ON ZWAMESSAGE.ZCHATSESSION = ZWACHATSESSION.Z_PK
+            LEFT JOIN ZWAGROUPMEMBER
+                ON ZWAMESSAGE.ZGROUPMEMBER = ZWAGROUPMEMBER.Z_PK
+        WHERE ZWAMESSAGE.ZMESSAGETYPE = 46
+            AND ZWAMESSAGEINFO.ZRECEIPTINFO IS NOT NULL
+            {date_filter}
+            {chat_filter_include}
+            {chat_filter_exclude}
+        ORDER BY ZWAMESSAGE.ZMESSAGEDATE ASC
+    """
+    c.execute(poll_query)
+
+    with tqdm(total=total_row_number, desc="Processing polls", unit="poll", leave=False) as pbar:
+        while (content := c.fetchone()) is not None:
+            contact_id = content["ZCONTACTJID"]
+            message_pk = content["ZMESSAGE"]
+            receipt_blob = content["ZRECEIPTINFO"]
+
+            current_chat = data.get_chat(contact_id)
+            if current_chat is None:
+                pbar.update(1)
+                continue
+
+            message = current_chat.get_message(message_pk)
+            if message is None:
+                pbar.update(1)
+                continue
+
+            try:
+                poll_data = decode_poll_from_receipt_blob(receipt_blob)
+            except Exception as e:
+                logging.warning(f"Failed to decode poll {message_pk}: {e}")
+                pbar.update(1)
+                continue
+
+            if poll_data is None:
+                pbar.update(1)
+                continue
+
+            # Build structured poll result with vote tallies
+            options = poll_data['options']
+            votes = poll_data['votes']
+
+            # Tally votes per option
+            option_votes = {i: [] for i in range(len(options))}
+            seen_voters = set()
+            for vote in votes:
+                voter_name = _resolve_voter_name(
+                    vote.get('voter_jid'), vote.get('is_creator', False), message, data)
+                voter_key = vote.get('voter_jid') or (
+                    "__creator__" if vote.get('is_creator') else "__unknown__")
+                if voter_key not in seen_voters:
+                    seen_voters.add(voter_key)
+                for idx in vote.get('selected_indices', []):
+                    if 0 <= idx < len(options):
+                        option_votes[idx].append(voter_name)
+
+            # Find max vote count for percentage calculation
+            max_votes = max((len(v) for v in option_votes.values()), default=0)
+
+            # Build option list with tallies
+            option_list = []
+            for i, opt_text in enumerate(options):
+                voters = option_votes.get(i, [])
+                vote_count = len(voters)
+                vote_pct = (vote_count / max_votes *
+                            100) if max_votes > 0 else 0
+                option_list.append({
+                    'text': opt_text,
+                    'vote_count': vote_count,
+                    'vote_pct': vote_pct,
+                    'voters': voters,
+                })
+
+            total_voters = len(seen_voters)
+
+            # Set poll data on message
+            message.poll = {
+                'type': 'poll',
+                'question': poll_data['question'],
+                'options': option_list,
+                'total_voters': total_voters,
+            }
+            message.data = f"\U0001f4ca {poll_data['question']}"
+
+            pbar.update(1)
+        total_time = pbar.format_dict['elapsed']
+    logging.info(
+        f"Processed {total_row_number} polls in {convert_time_unit(total_time)}")
 
 
 def format_call_data(call, content):

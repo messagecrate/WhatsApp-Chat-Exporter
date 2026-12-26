@@ -1,8 +1,18 @@
+import logging
+import os
+import base64
+import hashlib
 import pytest
 import random
 import string
+import subprocess
+import sys
+import time
+from markupsafe import Markup
 from unittest.mock import patch, mock_open, MagicMock
+from Whatsapp_Chat_Exporter import utility
 from Whatsapp_Chat_Exporter.utility import *
+from Whatsapp_Chat_Exporter.sanitizer import sanitize_except
 
 
 def test_convert_time_unit():
@@ -95,12 +105,55 @@ class TestSanitizeExcept:
     def test_mixed_tags(self):
         html = "<b>Bold</b><br><i>Italic</i><img src='evil.gif'><script>alert('XSS')</script>"
         assert sanitize_except(html) == Markup(
-            "&lt;b&gt;Bold&lt;/b&gt;<br>&lt;i&gt;Italic&lt;/i&gt;&lt;img src='evil.gif'&gt;&lt;script&gt;alert('XSS')&lt;/script&gt;")
+            '&lt;b&gt;Bold&lt;/b&gt;<br>&lt;i&gt;Italic&lt;/i&gt;&lt;img src=&#39;evil.gif&#39;&gt;&lt;script&gt;alert(&#39;XSS&#39;)&lt;/script&gt;')
 
     def test_attribute_stripping(self):
         html = "<br class='someclass'>"
-        assert sanitize_except(html) == Markup("<br>")
+        assert sanitize_except(html) == Markup("&lt;br class=&#39;someclass&#39;&gt;")
 
+    def test_advanced_sanitize_with_attributes_and_urls(self):
+        # The configuration you provided
+        kwargs = {
+            "tags": {"br", "a"},
+            "attributes": {"a": {"href"}},
+            "url_schemes": {"http", "https", "mailto"}
+        }
+
+        # 1. Allowed tag with allowed attribute and allowed scheme
+        html = "<a href='https://example.com'>Link</a>"
+        # The parser formats safe attributes with double quotes
+        assert sanitize_except(html, **kwargs) == Markup('<a href="https://example.com">Link</a>')
+
+        # 2. Allowed tag with another allowed scheme (mailto)
+        html = "<a href='mailto:test@example.com'>Email</a>"
+        assert sanitize_except(html, **kwargs) == Markup('<a href="mailto:test@example.com">Email</a>')
+
+        # 3. Relative URL (empty scheme), which should be allowed
+        html = "<a href='/about-us'>About</a>"
+        assert sanitize_except(html, **kwargs) == Markup('<a href="/about-us">About</a>')
+
+        # 4. Disallowed URL scheme (javascript:) -> Should escape the entire tag
+        html = "<a href='javascript:alert(1)'>Hack</a>"
+        assert sanitize_except(html, **kwargs) == Markup("&lt;a href=&#39;javascript:alert(1)&#39;&gt;Hack&lt;/a&gt;")
+
+        # 5. Disallowed URL scheme (data:) -> Should escape the entire tag
+        html = "<a href='data:text/html,<script>alert(1)</script>'>Hack</a>"
+        assert sanitize_except(html, **kwargs) == Markup("&lt;a href=&#39;data:text/html,&lt;script&gt;alert(1)&lt;/script&gt;&#39;&gt;Hack&lt;/a&gt;")
+
+        # 6. Allowed tag but contains a disallowed attribute (e.g., class, onclick) -> Should escape
+        html = "<a href='https://example.com' class='btn'>Link</a>"
+        assert sanitize_except(html, **kwargs) == Markup("&lt;a href=&#39;https://example.com&#39; class=&#39;btn&#39;&gt;Link&lt;/a&gt;")
+
+        html = "<a href='https://example.com' onclick='stealCookies()'>Link</a>"
+        assert sanitize_except(html, **kwargs) == Markup("&lt;a href=&#39;https://example.com&#39; onclick=&#39;stealCookies()&#39;&gt;Link&lt;/a&gt;")
+
+        # 7. Allowed tag with no attributes -> Should be fine
+        html = "<a>Empty</a>"
+        assert sanitize_except(html, **kwargs) == Markup("<a>Empty</a>")
+        
+        # 8. <br> tag should still work fine within this config
+        html = "Line 1<br>Line 2"
+        assert sanitize_except(html, **kwargs) == Markup("Line 1<br>Line 2")
 
 class TestDetermineDay:
     """determine_day reads the local time zone, as the HTML day separators
@@ -133,6 +186,29 @@ class TestDetermineDay:
     def test_local_midnight_between_two_close_timestamps(self):
         midnight = datetime(2023, 3, 16).timestamp()  # local midnight
         assert determine_day(midnight - 1800, midnight + 1800) == datetime(2023, 3, 16).date()
+
+    @pytest.mark.parametrize("last, current", [
+        # Millisecond-scale values are out of fromtimestamp's range everywhere
+        (1678886400, 1678886400000),
+        (1678886400000, 1678886400),
+    ])
+    def test_out_of_range_timestamps_show_no_separator(self, last, current):
+        assert determine_day(last, current) is None
+
+    def test_epoch_timestamp_starts_a_new_day(self):
+        # The clamp used for iOS placeholder rows (#19/#75) renders as the Unix epoch.
+        assert determine_day(0, 1678886400) == datetime.fromtimestamp(1678886400).date()
+
+    @pytest.mark.parametrize("last, current", [
+        (1678886400, -2064145),  # #19: APPLE_TIME + ZMESSAGEDATE for a placeholder row
+        (-2064145, 1678886400),
+        (-2064145, -2064145),
+    ])
+    def test_negative_timestamps_show_no_separator_on_windows(self, last, current):
+        # On Windows, datetime.fromtimestamp raises OSError 22 for negative values.
+        with patch("Whatsapp_Chat_Exporter.utility.datetime") as mock_datetime:
+            mock_datetime.fromtimestamp.side_effect = OSError(22, "Invalid argument")
+            assert determine_day(last, current) is None
 
 
 class TestGetFileName:
@@ -214,13 +290,111 @@ class TestGetStatusLocation:
 
         assert result == os.path.join(offline_static, "w3.css")
         mock_mkdir.assert_called_once_with(os.path.join(output_folder, offline_static))
-        mock_urlopen.assert_called_once_with("https://www.w3schools.com/w3css/4/w3.css")
+        request = mock_urlopen.call_args.args[0]
+        assert request.full_url == "https://www.w3schools.com/w3css/4/w3.css"
+        assert request.get_header("User-agent").startswith("WhatsApp-Chat-Exporter")
         mock_open_file.assert_called_once_with(os.path.join(output_folder, offline_static, "w3.css"), "wb")
         mock_open_file().write.assert_called_once_with(b'W3.CSS Content')
 
     def test_offline_static_not_set(self):
         result = get_status_location("output_folder", "")
         assert result == "https://www.w3schools.com/w3css/4/w3.css"
+
+
+class TestGetTailwindLocation:
+    @patch('os.path.isdir')
+    @patch('os.path.isfile')
+    @patch('os.mkdir')
+    @patch('urllib.request.urlopen')
+    @patch('builtins.open', new_callable=mock_open)
+    def test_offline_static_set(
+        self, mock_open_file, mock_urlopen, mock_mkdir, mock_isfile, mock_isdir, monkeypatch
+    ):
+        mock_isdir.return_value = False
+        mock_isfile.return_value = False
+        mock_response = MagicMock()
+        content = b'Tailwind CSS Content'
+        mock_response.read.return_value = content
+        mock_urlopen.return_value.__enter__.return_value = mock_response
+        checksum = "sha512-" + base64.b64encode(hashlib.sha512(content).digest()).decode("ascii")
+        monkeypatch.setattr(utility, "_TAILWIND_SHA512", checksum)
+        output_folder = "output_folder"
+        offline_static = "offline_static"
+
+        result = get_tailwind_location(output_folder, offline_static)
+
+        assert result == os.path.join(offline_static, "tailwindcss.js")
+        mock_mkdir.assert_called_once_with(os.path.join(output_folder, offline_static))
+        mock_urlopen.assert_called_once()
+        request = mock_urlopen.call_args.args[0]
+        assert request.full_url == (
+            "https://cdnjs.cloudflare.com/ajax/libs/tailwindcss-browser/4.3.5/index.global.min.js"
+        )
+        assert request.get_header("User-agent").startswith("WhatsApp-Chat-Exporter")
+        mock_open_file.assert_called_once_with(
+            os.path.join(output_folder, offline_static, "tailwindcss.js"), "wb"
+        )
+        mock_open_file().write.assert_called_once_with(b'Tailwind CSS Content')
+
+    def test_offline_static_not_set(self):
+        result = get_tailwind_location("output_folder", "")
+        assert result == "https://cdnjs.cloudflare.com/ajax/libs/tailwindcss-browser/4.3.5/index.global.min.js"
+
+    @patch('urllib.request.urlopen')
+    def test_embed_css_returns_verified_content_without_creating_a_file(
+        self, mock_urlopen, monkeypatch
+    ):
+        content = b"window.tailwindReady = true;"
+        mock_response = MagicMock()
+        mock_response.read.return_value = content
+        mock_urlopen.return_value.__enter__.return_value = mock_response
+        checksum = "sha512-" + base64.b64encode(
+            hashlib.sha512(content).digest()
+        ).decode("ascii")
+        monkeypatch.setattr(utility, "_TAILWIND_SHA512", checksum)
+
+        result = get_tailwind_location(
+            "output_folder", "offline_static", embed_css=True
+        )
+
+        assert isinstance(result, Markup)
+        assert result == f"<script>{content.decode('utf-8')}</script>"
+        mock_urlopen.assert_called_once()
+        assert mock_urlopen.call_args.args[0].full_url == utility._TAILWIND_URL
+
+    @patch('os.path.isdir')
+    @patch('os.path.isfile')
+    @patch('os.mkdir')
+    @patch('urllib.request.urlopen')
+    @patch('builtins.open', new_callable=mock_open)
+    def test_checksum_mismatch_aborts_before_writing(
+        self, mock_open_file, mock_urlopen, mock_mkdir, mock_isfile, mock_isdir
+    ):
+        mock_isdir.return_value = False
+        mock_isfile.return_value = False
+        mock_response = MagicMock()
+        mock_response.read.return_value = b'Unexpected Tailwind content'
+        mock_urlopen.return_value.__enter__.return_value = mock_response
+
+        with pytest.raises(ValueError, match="Tailwind CSS checksum mismatch"):
+            get_tailwind_location("output_folder", "offline_static")
+
+        mock_open_file.assert_not_called()
+
+    @patch('os.path.isdir')
+    @patch('os.path.isfile')
+    @patch('urllib.request.urlopen')
+    @patch('builtins.open', new_callable=mock_open, read_data=b'Unexpected cached content')
+    def test_cached_checksum_mismatch_aborts(
+        self, mock_open_file, mock_urlopen, mock_isfile, mock_isdir
+    ):
+        mock_isdir.return_value = True
+        mock_isfile.return_value = True
+
+        with pytest.raises(ValueError, match="Tailwind CSS checksum mismatch"):
+            get_tailwind_location("output_folder", "offline_static")
+
+        mock_urlopen.assert_not_called()
 
 
 class TestSafeName:
@@ -361,3 +535,151 @@ class TestGetChatCondition:
         
         result = get_chat_condition(["user-name"], True, ["username"])
         assert result == "AND ( username LIKE '%user-name%')"
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="TZ environment variable requires time.tzset")
+@pytest.mark.parametrize("tz, expected", [
+    ("<-03>3", -3.0),
+    ("<+07>-7", 7.0),
+    ("UTC", 0.0),
+])
+def test_current_tz_offset(tz, expected):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from datetime import datetime; print(datetime.now().astimezone().utcoffset().total_seconds() / 3600)",
+        ],
+        env={**os.environ, "TZ": tz},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert float(result.stdout.strip()) == expected
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="TZ environment variable requires time.tzset")
+@pytest.mark.parametrize("tz, timezone_offset, expected", [
+    ("<-03>3", 0, "2022-12-31T22:30:00"),
+    ("<+07>-7", 0, "2023-01-01T08:30:00"),
+    ("<-03>3", 7, "2023-01-01T08:30:00"),
+])
+def test_telegram_json_format_date(monkeypatch, tz, timezone_offset, expected):
+    monkeypatch.setenv("TZ", tz)
+    time.tzset()
+    data = {
+        "name": "Test",
+        "messages": {
+            "1": {
+                "timestamp": 1672536600,
+                "from_me": True,
+                "sender": None,
+                "key_id": "A",
+                "reply": None,
+                "data": "Hello",
+            }
+        },
+    }
+    try:
+        result = telegram_json_format("1234567890@s.whatsapp.net", data, timezone_offset)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert result["messages"][0]["date"] == expected
+
+
+def _make_html_file(folder, name, size):
+    with open(folder / name, "wb") as f:
+        f.truncate(size)
+
+
+def test_warn_about_large_html_files(tmp_path, caplog):
+    _make_html_file(tmp_path, "big.html", LARGE_HTML_SIZE + 1)
+    _make_html_file(tmp_path, "small.html", LARGE_HTML_SIZE)
+    _make_html_file(tmp_path, "big.txt", LARGE_HTML_SIZE + 1)
+    with caplog.at_level(logging.WARNING):
+        warn_about_large_html_files(str(tmp_path))
+    assert "big.html" in caplog.text
+    assert "small.html" not in caplog.text
+    assert "big.txt" not in caplog.text
+    assert "--size 0" in caplog.text
+
+
+def test_no_warning_without_large_html_files(tmp_path, caplog):
+    _make_html_file(tmp_path, "small.html", 10)
+    with caplog.at_level(logging.WARNING):
+        warn_about_large_html_files(str(tmp_path))
+    assert caplog.text == ""
+
+
+class TestSanitizePathJoin:
+    def test_valid_paths(self, tmp_path):
+        base = os.path.abspath(str(tmp_path))
+
+        assert sanitize_path_join(base, "file.txt") == os.path.join(base, "file.txt")
+        assert sanitize_path_join(base, "subdir/file.txt") == os.path.join(base, "subdir", "file.txt")
+        assert sanitize_path_join(base, "a/b/c/deep_file.json") == os.path.join(base, "a", "b", "c", "deep_file.json")
+        assert sanitize_path_join(base, "/leading/slash.txt") == os.path.join(base, "leading", "slash.txt")
+        assert sanitize_path_join(base, "///multiple//slashes///file.txt") == os.path.join(base, "multiple", "slashes", "file.txt")
+        assert sanitize_path_join(base, r"windows\backslash\path.txt") == os.path.join(base, "windows", "backslash", "path.txt")
+        assert sanitize_path_join(base, "mixed/slashes\\file.txt") == os.path.join(base, "mixed", "slashes", "file.txt")
+        assert sanitize_path_join(base, "./current/dir/file.txt") == os.path.join(base, "current", "dir", "file.txt")
+        assert sanitize_path_join(base, "~user/profile.png") == os.path.join(base, "user", "profile.png")
+        assert sanitize_path_join(base, "~/home/file.txt") == os.path.join(base, "home", "file.txt")
+        assert sanitize_path_join(base, "~~double_tilde/file.txt") == os.path.join(base, "double_tilde", "file.txt")
+        assert sanitize_path_join(base, "file with spaces.txt") == os.path.join(base, "file with spaces.txt")
+        assert sanitize_path_join(base, "unicode_文件_🚀.txt") == os.path.join(base, "unicode_文件_🚀.txt")
+        assert sanitize_path_join(base, r"\\server\share\file.txt") == os.path.join(base, "server", "share", "file.txt")
+
+    def test_traversal_stripped(self, tmp_path):
+        base = os.path.abspath(str(tmp_path))
+
+        assert sanitize_path_join(base, "../outside.txt") == os.path.join(base, "outside.txt")
+        assert sanitize_path_join(base, "../../etc/passwd") == os.path.join(base, "etc", "passwd")
+        assert sanitize_path_join(base, "subdir/../../escape.txt") == os.path.join(base, "subdir", "escape.txt")
+        assert sanitize_path_join(base, r"..\..\windows\system32") == os.path.join(base, "windows", "system32")
+
+    def test_windows_ads_and_drives(self, tmp_path):
+        base = os.path.abspath(str(tmp_path))
+
+        # Alternate Data Streams
+        assert sanitize_path_join(base, "file.txt::$DATA") == os.path.join(base, "file.txt")
+        assert sanitize_path_join(base, "dir/secret.txt:Zone.Identifier") == os.path.join(base, "dir", "secret.txt")
+        assert sanitize_path_join(base, "file.txt:stream1:stream2") == os.path.join(base, "file.txt")
+
+        # Drive letters (now works cross-platform)
+        assert sanitize_path_join(base, r"C:\Windows\System32\cmd.exe") == os.path.join(base, "Windows", "System32", "cmd.exe")
+        assert sanitize_path_join(base, "D:relative.txt") == os.path.join(base, "relative.txt")
+
+        # Combined drive letter + ADS
+        assert sanitize_path_join(base, "C:file.txt::$DATA") == os.path.join(base, "file.txt")
+        assert sanitize_path_join(base, r"C:\dir\file.txt::$DATA") == os.path.join(base, "dir", "file.txt")
+
+    def test_invalid_paths(self, tmp_path):
+        base = os.path.abspath(str(tmp_path))
+
+        assert sanitize_path_join(base, "") is None
+        assert sanitize_path_join(base, "/") is None
+        assert sanitize_path_join(base, "///") is None
+        assert sanitize_path_join(base, "\\") is None
+        assert sanitize_path_join(base, ".") is None
+        assert sanitize_path_join(base, "..") is None
+        assert sanitize_path_join(base, "../..") is None
+        assert sanitize_path_join(base, "./../.") is None
+        assert sanitize_path_join(base, "~") is None
+        assert sanitize_path_join(base, "~~~") is None
+        assert sanitize_path_join(base, "~/") is None
+        assert sanitize_path_join(base, "C:") is None
+        assert sanitize_path_join(base, "C:/") is None
+        assert sanitize_path_join(base, "::$DATA") is None
+        assert sanitize_path_join(base, "C:::$DATA") is None
+        assert sanitize_path_join(base, "dir/::$DATA") is None
+        assert sanitize_path_join(base, "file\x00.txt") is None
+        assert sanitize_path_join(base, "\x00") is None
+        assert sanitize_path_join(base, "dir/\x00/file.txt") is None
+
+    def test_base_trailing_slash(self, tmp_path):
+        base = os.path.abspath(str(tmp_path))
+        base_with_slash = base + os.sep
+
+        assert sanitize_path_join(base_with_slash, "subdir/file.txt") == os.path.join(base, "subdir", "file.txt")
+

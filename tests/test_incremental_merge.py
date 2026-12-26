@@ -1,14 +1,14 @@
 import os
 import json
 import pytest
-from unittest.mock import patch, mock_open, call, MagicMock
+from unittest.mock import patch, mock_open, MagicMock
 from Whatsapp_Chat_Exporter.utility import incremental_merge
-from Whatsapp_Chat_Exporter.data_model import ChatStore
 
 # Test data setup
 BASE_PATH = "AppDomainGroup-group.net.whatsapp.WhatsApp.shared"
 chat_data_1 = {
     "12345678@s.whatsapp.net": {
+        'aliases': [],
         "name": "Friend",
         "type": "ios",
         "my_avatar": os.path.join(BASE_PATH, "Media", "Profile", "Photo.jpg"),
@@ -44,6 +44,7 @@ chat_data_1 = {
 
 chat_data_2 = {
     "12345678@s.whatsapp.net": {
+        'aliases': [],
         "name": "Friend",
         "type": "ios",
         "my_avatar": os.path.join(BASE_PATH, "Media", "Profile", "Photo.jpg"),
@@ -80,6 +81,7 @@ chat_data_2 = {
 # Expected merged data - should contain all messages with all fields initialized as they would be by Message class
 chat_data_merged = {
     "12345678@s.whatsapp.net": {
+        'aliases': [],
         "name": "Friend",
         "type": "ios",
         "my_avatar": os.path.join(BASE_PATH, "Media", "Profile", "Photo.jpg"),
@@ -95,7 +97,6 @@ chat_data_merged = {
                 "time": "10:17",
                 "media": False,
                 "key_id": "34B5EF10FBCA37B7E",
-                "full_key_id": None,
                 "meta": False,
                 "data": "I'm here",
                 "sender": None,
@@ -108,16 +109,18 @@ chat_data_merged = {
                 "safe": False,
                 "mime": None,
                 "reply": None,
-                "reply_key_id": None,
                 "quoted_data": None,
                 'reactions': {},
                 'reaction_details': None,
                 "caption": None,
                 "thumb": None,
+                "original_mime": None,
                 "sticker": False,
                 "message_type": None,
                 "received_timestamp": None,
-                "read_timestamp": None
+                "read_timestamp": None,
+                "poll": None,
+                "edited": False
             },
             "24691": {
                 "from_me": False,
@@ -125,7 +128,6 @@ chat_data_merged = {
                 "time": "10:17",
                 "media": False,
                 "key_id": "34B5EF10FBCA37B8E",
-                "full_key_id": None,
                 "meta": False,
                 "data": "Great to see you",
                 "sender": None,
@@ -138,16 +140,18 @@ chat_data_merged = {
                 "safe": False,
                 "mime": None,
                 "reply": None,
-                "reply_key_id": None,
                 "quoted_data": None,
                 'reactions': {},
                 'reaction_details': None,
                 "caption": None,
                 "thumb": None,
+                "original_mime": None,
                 "sticker": False,
                 "message_type": None,
                 "received_timestamp": None,
-                "read_timestamp": None
+                "read_timestamp": None,
+                "poll": None,
+                "edited": False
             },
             "24692": {
                 "from_me": False,
@@ -155,7 +159,6 @@ chat_data_merged = {
                 "time": "10:17",
                 "media": False,
                 "key_id": "34B5EF10FBCA37B9E",
-                "full_key_id": None,
                 "meta": False,
                 "data": "Hi there!",
                 "sender": None,
@@ -168,16 +171,18 @@ chat_data_merged = {
                 "safe": False,
                 "mime": None,
                 "reply": None,
-                "reply_key_id": None,
                 "quoted_data": None,
                 'reactions': {},
                 'reaction_details': None,
                 "caption": None,
                 "thumb": None,
+                "original_mime": None,
                 "sticker": False,
                 "message_type": None,
                 "received_timestamp": None,
-                "read_timestamp": None
+                "read_timestamp": None,
+                "poll": None,
+                "edited": False
             },
         }
     }
@@ -251,7 +256,7 @@ def test_incremental_merge_existing_file_with_changes(mock_filesystem):
     mock_write = MagicMock(side_effect=mock_file_write)
 
     with patch("builtins.open", mock_open()) as mock_file:
-        def mock_file_read(filename, mode="r"):
+        def mock_file_read(filename, mode="r", encoding=None):
             if mode == 'w':
                 file_mock = mock_open().return_value
                 file_mock.write.side_effect = mock_write
@@ -269,9 +274,9 @@ def test_incremental_merge_existing_file_with_changes(mock_filesystem):
         incremental_merge(source_dir, target_dir, media_dir, 2, True)
 
         # Verify file operations using os.path.join
-        mock_file.assert_any_call(source_file, "r")
-        mock_file.assert_any_call(target_file, "r")
-        mock_file.assert_any_call(target_file, "w")
+        mock_file.assert_any_call(source_file, encoding="utf-8")
+        mock_file.assert_any_call(target_file, encoding="utf-8")
+        mock_file.assert_any_call(target_file, "w", encoding="utf-8")
 
         # Rest of verification code...
         assert mock_write.called, "Write method was never called"
@@ -305,7 +310,7 @@ def test_incremental_merge_existing_file_no_changes(mock_filesystem):
     }
 
     with patch("builtins.open", mock_open()) as mock_file:
-        def mock_file_read(filename, mode="r"):
+        def mock_file_read(filename, mode="r", encoding=None):
             if mode == 'w':
                 file_mock = mock_open().return_value
                 return file_mock
@@ -351,7 +356,7 @@ def test_incremental_merge_media_copy(mock_filesystem):
     }
 
     with patch("builtins.open", mock_open()) as mock_file:
-        def mock_file_read(filename, mode="r"):
+        def mock_file_read(filename, mode="r", encoding=None):
             if mode == 'w':
                 file_mock = mock_open().return_value
                 return file_mock

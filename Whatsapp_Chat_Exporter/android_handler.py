@@ -1,26 +1,33 @@
 #!/usr/bin/python3
 
 import logging
+import re
 import sqlite3
 import os
 import shutil
 from tqdm import tqdm
 from pathlib import Path
 from mimetypes import MimeTypes
-from markupsafe import escape as htmle
+from markupsafe import Markup, escape
+from contextlib import closing
 from base64 import b64decode, b64encode
-from datetime import datetime
 from Whatsapp_Chat_Exporter.data_model import ChatStore, Message
 from Whatsapp_Chat_Exporter.identity import (
     NO_FILTER, NO_IDENTITY, IdentityResolver, assign_members, is_one_to_one_chat, member_entry,
     reaction_entry, start_reaction_details
 )
-from Whatsapp_Chat_Exporter.utility import MAX_SIZE, ROW_SIZE, JidType, Device, get_jid_map_join
+from Whatsapp_Chat_Exporter.utility import MAX_SIZE, MEDIA_WITH_CAPTION, ROW_SIZE, JidType, Device, get_jid_map_join
 from Whatsapp_Chat_Exporter.utility import rendering, get_file_name, setup_template, get_cond_for_empty
-from Whatsapp_Chat_Exporter.utility import get_status_location, convert_time_unit, get_jid_map_selection
+from Whatsapp_Chat_Exporter.utility import (
+    get_status_location,
+    get_tailwind_location,
+    convert_time_unit,
+    get_jid_map_selection,
+    _to_html_media_path
+)
+from Whatsapp_Chat_Exporter.utility import warn_about_large_html_files, _date_from_timestamp, sanitize_path_join
 from Whatsapp_Chat_Exporter.utility import get_chat_condition, safe_name, bytes_to_readable, determine_metadata
-
-
+from Whatsapp_Chat_Exporter.media_timestamp import process_media_with_timestamp
 
 
 def _build_identity_resolver(db):
@@ -78,16 +85,19 @@ def contacts(db, data, enrich_from_vcards):
     else:
         logging.info(f"Processed {total_row_number} contacts")
 
-    c.execute("SELECT jid, COALESCE(display_name, wa_name) as display_name, status FROM wa_contacts;")
-    
+    c.execute(
+        "SELECT jid, COALESCE(display_name, wa_name) as display_name, status FROM wa_contacts;")
+
     with tqdm(total=total_row_number, desc="Processing contacts", unit="contact", leave=False) as pbar:
         while (row := _fetch_row_safely(c)) is not None:
-            current_chat = data.add_chat(row["jid"], ChatStore(Device.ANDROID, row["display_name"]))
+            current_chat = data.add_chat(row["jid"], ChatStore(
+                Device.ANDROID, row["display_name"]))
             if row["status"] is not None:
                 current_chat.status = row["status"]
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
-    logging.info(f"Processed {total_row_number} contacts in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Processed {total_row_number} contacts in {convert_time_unit(total_time)}")
 
     return True
 
@@ -159,7 +169,7 @@ def _add_group_members(db, data, filter_chat=NO_FILTER):
     assign_members(data, entries, filter_chat)
 
 
-def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, filter_empty, no_reply):
+def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, filter_empty):
     """
     Process WhatsApp messages from the database.
 
@@ -173,13 +183,16 @@ def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, 
         filter_empty: Filter for empty chats
     """
     c = db.cursor()
-    total_row_number = _get_message_count(c, filter_empty, filter_date, filter_chat, data.get_system("jid_map_exists"))
+    total_row_number = _get_message_count(
+        c, filter_empty, filter_date, filter_chat, data.get_system("jid_map_exists"))
 
     try:
-        content_cursor = _get_messages_cursor_legacy(c, filter_empty, filter_date, filter_chat)
+        content_cursor = _get_messages_cursor_legacy(
+            c, filter_empty, filter_date, filter_chat)
         table_message = False
     except sqlite3.OperationalError as e:
-        logging.debug(f'Got sql error "{e}" in _get_message_cursor_legacy trying fallback.\n')
+        logging.debug(
+            f'Got sql error "{e}" in _get_message_cursor_legacy trying fallback.\n')
         try:
             content_cursor = _get_messages_cursor_new(
                 c,
@@ -187,27 +200,34 @@ def messages(db, data, media_folder, timezone_offset, filter_date, filter_chat, 
                 filter_date,
                 filter_chat,
                 data.get_system("transcription_selection"),
-                data.get_system("jid_map_exists")
+                data.get_system("jid_map_exists"),
+                data.get_system("media_caption_selection")
             )
             table_message = True
         except Exception as e:
             raise e
 
+    data.set_system("lid_map", _get_lid_map(db) if data.get_system("jid_map_exists") else {})
+
     with tqdm(total=total_row_number, desc="Processing messages", unit="msg", leave=False) as pbar:
         while (content := _fetch_row_safely(content_cursor)) is not None:
-            _process_single_message(data, content, table_message, timezone_offset)
+            _process_single_message(
+                data, content, table_message, timezone_offset)
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
     _get_reactions(db, data)
     _add_group_members(db, data, filter_chat)
-    logging.info(f"Processed {total_row_number} messages in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Processed {total_row_number} messages in {convert_time_unit(total_time)}")
 
 # Helper functions for message processing
+
 
 def _get_message_count(cursor, filter_empty, filter_date, filter_chat, jid_map_exists):
     """Get the total number of messages to process."""
     try:
-        empty_filter = get_cond_for_empty(filter_empty, "messages.key_remote_jid", "messages.needs_push")
+        empty_filter = get_cond_for_empty(
+            filter_empty, "messages.key_remote_jid", "messages.needs_push")
         date_filter = f'AND timestamp {filter_date}' if filter_date is not None else ''
         include_filter = get_chat_condition(
             filter_chat[0], True, ["messages.key_remote_jid", "messages.remote_resource"], "jid", "android")
@@ -226,11 +246,14 @@ def _get_message_count(cursor, filter_empty, filter_date, filter_chat, jid_map_e
                         {include_filter}
                         {exclude_filter}""")
     except sqlite3.OperationalError as e:
-        logging.debug(f'Got sql error "{e}" in _get_message_count trying fallback.\n')
+        logging.debug(
+            f'Got sql error "{e}" in _get_message_count trying fallback.\n')
 
-        empty_filter = get_cond_for_empty(filter_empty, "key_remote_jid", "broadcast")
+        empty_filter = get_cond_for_empty(
+            filter_empty, "key_remote_jid", "broadcast")
         date_filter = f'AND timestamp {filter_date}' if filter_date is not None else ''
-        remote_jid_selection, group_jid_selection = get_jid_map_selection(jid_map_exists)
+        remote_jid_selection, group_jid_selection = get_jid_map_selection(
+            jid_map_exists)
         include_filter = get_chat_condition(
             filter_chat[0], True, ["key_remote_jid", "group_sender_jid"], "jid", "android")
         exclude_filter = get_chat_condition(
@@ -259,7 +282,8 @@ def _get_message_count(cursor, filter_empty, filter_date, filter_chat, jid_map_e
 
 def _get_messages_cursor_legacy(cursor, filter_empty, filter_date, filter_chat):
     """Get cursor for legacy database schema."""
-    empty_filter = get_cond_for_empty(filter_empty, "messages.key_remote_jid", "messages.needs_push")
+    empty_filter = get_cond_for_empty(
+        filter_empty, "messages.key_remote_jid", "messages.needs_push")
     date_filter = f'AND messages.timestamp {filter_date}' if filter_date is not None else ''
     include_filter = get_chat_condition(
         filter_chat[0], True, ["messages.key_remote_jid", "messages.remote_resource"], "jid_global", "android")
@@ -289,8 +313,17 @@ def _get_messages_cursor_legacy(cursor, filter_empty, filter_date, filter_chat):
                             jid_old.raw_string as old_jid,
                             jid_new.raw_string as new_jid,
                             jid_global.type as jid_type,
-                            COALESCE(receipt_user.receipt_timestamp, messages.received_timestamp) as received_timestamp,
-                            COALESCE(receipt_user.read_timestamp, receipt_user.played_timestamp, messages.read_device_timestamp) as read_timestamp
+                            CASE
+                                WHEN receipt_user.receipt_timestamp > 0 THEN receipt_user.receipt_timestamp
+                                WHEN messages.received_timestamp > 0 THEN messages.received_timestamp
+                                ELSE NULL
+                            END AS received_timestamp,
+                            CASE
+                                WHEN receipt_user.read_timestamp > 0 THEN receipt_user.read_timestamp
+                                WHEN receipt_user.played_timestamp > 0 THEN receipt_user.played_timestamp
+                                WHEN messages.read_device_timestamp > 0 THEN messages.read_device_timestamp
+                                ELSE NULL
+                            END AS read_timestamp
                     FROM messages
                         LEFT JOIN messages_quotes
                             ON messages.quoted_row_id = messages_quotes._id
@@ -323,17 +356,20 @@ def _get_messages_cursor_legacy(cursor, filter_empty, filter_date, filter_chat):
 
 
 def _get_messages_cursor_new(
-        cursor,
-        filter_empty,
-        filter_date,
-        filter_chat,
-        transcription_selection,
-        jid_map_exists
-    ):
+    cursor,
+    filter_empty,
+    filter_date,
+    filter_chat,
+    transcription_selection,
+    jid_map_exists,
+    media_caption_selection
+):
     """Get cursor for new database schema."""
-    empty_filter = get_cond_for_empty(filter_empty, "key_remote_jid", "broadcast")
+    empty_filter = get_cond_for_empty(
+        filter_empty, "key_remote_jid", "broadcast")
     date_filter = f'AND message.timestamp {filter_date}' if filter_date is not None else ''
-    remote_jid_selection, group_jid_selection = get_jid_map_selection(jid_map_exists)
+    remote_jid_selection, group_jid_selection = get_jid_map_selection(
+        jid_map_exists)
     include_filter = get_chat_condition(
         filter_chat[0], True, ["key_remote_jid", "group_sender_jid"], "jid_global", "android")
     exclude_filter = get_chat_condition(
@@ -364,9 +400,18 @@ def _get_messages_cursor_new(
                             jid_old.raw_string as old_jid,
                             jid_new.raw_string as new_jid,
                             jid_global.type as jid_type,
-                            COALESCE(receipt_user.receipt_timestamp, message.received_timestamp) as received_timestamp,
-                            COALESCE(receipt_user.read_timestamp, receipt_user.played_timestamp) as read_timestamp,
-                            {transcription_selection}
+                            CASE 
+                                WHEN receipt_user.receipt_timestamp > 0 THEN receipt_user.receipt_timestamp
+                                WHEN message.received_timestamp > 0 THEN message.received_timestamp
+                                ELSE message.timestamp
+                            END AS received_timestamp,
+                            CASE 
+                                WHEN receipt_user.read_timestamp > 0 THEN receipt_user.read_timestamp
+                                WHEN receipt_user.played_timestamp > 0 THEN receipt_user.played_timestamp
+                                ELSE receipt_user.played_timestamp
+                            END AS read_timestamp,
+                            {transcription_selection},
+                            {media_caption_selection}
                     FROM message
                         LEFT JOIN message_quoted
                             ON message_quoted.message_row_id = message._id
@@ -418,7 +463,8 @@ def _fetch_row_safely(cursor):
             # Not sure how often this might happen, but this check should reduce the overhead
             # if DEBUG flag is not set.
             if logging.isEnabledFor(logging.DEBUG):
-                logging.debug(f'Got sql error "{e}" in _fetch_row_safely ignoring row.\n')
+                logging.debug(
+                    f'Got sql error "{e}" in _fetch_row_safely ignoring row.\n')
             continue
 
 
@@ -447,8 +493,7 @@ def _process_single_message(data, content, table_message, timezone_offset):
         timezone_offset=timezone_offset,
         message_type=content["media_wa_type"],
         received_timestamp=content["received_timestamp"],
-        read_timestamp=content["read_timestamp"],
-        full_key_id=content["key_id"]
+        read_timestamp=content["read_timestamp"]
     )
 
     # Handle binary data
@@ -466,7 +511,6 @@ def _process_single_message(data, content, table_message, timezone_offset):
     # Handle quoted messages
     if content["quoted"] is not None:
         message.reply = content["quoted"]
-        message.reply_key_id = content["quoted"]
         if content["quoted_data"] is not None and len(content["quoted_data"]) > 200:
             message.quoted_data = content["quoted_data"][:201] + "..."
         else:
@@ -480,7 +524,10 @@ def _process_single_message(data, content, table_message, timezone_offset):
         message.caption = content["media_caption"]
     elif table_message:
         # New schema
-        if content["media_wa_type"] == 1 and content["data"] is not None:
+        if content["media_caption"] and content["media_wa_type"] != 15:
+            # A deleted message (15) shows no caption.
+            message.caption = content["media_caption"]
+        elif content["media_wa_type"] in MEDIA_WITH_CAPTION and content["data"] is not None:
             message.caption = content["data"]
         elif content["media_wa_type"] == 2 and content["transcription_text"] is not None:
             message.caption = f'"{content["transcription_text"]}"'
@@ -494,17 +541,27 @@ def _process_single_message(data, content, table_message, timezone_offset):
         # Real message
         _process_regular_message(message, content, table_message)
 
+    # Show @mentions of LIDs the same way as message senders
+    message.data = _resolve_mentions(message.data, data)
+    message.caption = _resolve_mentions(message.caption, data)
+    message.quoted_data = _resolve_mentions(message.quoted_data, data)
+
     current_chat.add_message(content["_id"], message)
 
 
 def _process_binary_message(message, content):
     """Process binary message data."""
-    message.data = ("The message is binary data and its base64 is "
-                    '<a href="https://gchq.github.io/CyberChef/#recipe=From_Base64'
-                    "('A-Za-z0-9%2B/%3D',true,false)Text_Encoding_Brute_Force"
-                    f"""('Decode')&input={b64encode(b64encode(content["data"])).decode()}">""")
-    message.data += b64encode(content["data"]).decode("utf-8") + "</a>"
-    message.safe = message.meta = True
+    encoded_input = b64encode(b64encode(content["data"])).decode()
+    link_text = b64encode(content["data"]).decode("utf-8")
+    message.data = (
+        Markup("The message is binary data and its base64 is "
+               '<a href="https://gchq.github.io/CyberChef/#recipe=From_Base64'
+               "('A-Za-z0-9%2B/%3D',true,false)Text_Encoding_Brute_Force"
+               "('Decode')&input=")
+        + Markup(encoded_input)
+        + Markup('">') + Markup(link_text) + Markup("</a>")
+    )
+    message.meta = True
 
 
 def _row_sender_identity(content, data, table_message):
@@ -579,9 +636,6 @@ def _process_metadata_message(message, content, data, table_message):
             name = "You"
 
     message.data = determine_metadata(content, name or fallback)
-
-    if isinstance(message.data, str) and "<br>" in message.data:
-        message.safe = True
 
     if content["jid_type"] == JidType.GROUP and message.data is not None:
         _set_group_action(message, content, name or fallback,
@@ -665,53 +719,95 @@ def _format_message_text(text):
     return text
 
 
+def _get_lid_map(db):
+    """Map LID users to their phone number JIDs using the jid_map table."""
+    query = """
+        SELECT lid.user AS lid_user, pn.raw_string AS pn_jid
+        FROM jid_map
+            INNER JOIN jid lid
+                ON jid_map.lid_row_id = lid._id
+            INNER JOIN jid pn
+                ON jid_map.jid_row_id = pn._id
+        WHERE lid.user IS NOT NULL AND pn.raw_string IS NOT NULL
+    """
+    with closing(db.cursor()) as c:
+        c.execute(query)
+        return {row["lid_user"]: row["pn_jid"] for row in c.fetchall()}
+
+
+def _resolve_mentions(text, data):
+    """Replace @<LID> mentions in text with the contact name or phone number, as used for message senders."""
+    lid_map = data.get_system("lid_map")
+    if not isinstance(text, str) or not lid_map or "@" not in text:
+        return text
+
+    def replace(match):
+        pn_jid = lid_map.get(match.group(1))
+        if pn_jid is None:
+            return match.group(0)
+        name = data.get_chat(pn_jid).name if pn_jid in data else None
+        return "@" + (name or pn_jid.split("@")[0])
+
+    return re.sub(r"(?<!\w)@(\d+)\b", replace, text)
+
+
 def _get_reactions(db, data):
     """
     Process message reactions. Only new schema is supported.
     Chat filter is not applied here at the moment. Maybe in the future.
     """
     c = db.cursor()
-    
+
     try:
         # Check if tables exist, old schema might not have reactions or in somewhere else
-        c.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='message_add_on'")
+        c.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='message_add_on'")
         if c.fetchone()[0] == 0:
             logging.info("There is no message_add_on table; reaction_details is left null.")
             return
 
         logging.info("Processing reactions...", extra={"clear": True})
 
-        # For reaction_details: the phone id behind an @lid reactor, as for a group
-        # sender, and behind an @lid chat, which the message query stores under it.
-        jid_map_exists = data.get_system("jid_map_exists")
-        sender_mapped = "sender_phone_jid.raw_string" if jid_map_exists else "NULL"
-        chat_mapped = "chat_phone_jid.raw_string" if jid_map_exists else "NULL"
-        sender_phone_join = _phone_jid_join("message_add_on.sender_jid_row_id", "sender_phone_jid", jid_map_exists)
-        chat_phone_join = _phone_jid_join("chat.jid_row_id", "chat_phone_jid", jid_map_exists)
+        # Resolve LIDs to phone number JIDs the same way messages are keyed (see get_jid_map_join),
+        # so reactors match message senders and reactions in LID-keyed chats are not dropped.
+        if data.get_system("jid_map_exists"):
+            sender_selection = "COALESCE(sender_pn.raw_string, jid.raw_string)"
+            chat_selection = "COALESCE(chat_pn.raw_string, chat_jid.raw_string)"
+            jid_map_join = """LEFT JOIN jid_map AS sender_map
+                    ON message_add_on.sender_jid_row_id = sender_map.lid_row_id
+                LEFT JOIN jid sender_pn
+                    ON sender_map.jid_row_id = sender_pn._id
+                LEFT JOIN jid_map AS chat_map
+                    ON chat.jid_row_id = chat_map.lid_row_id
+                LEFT JOIN jid chat_pn
+                    ON chat_map.jid_row_id = chat_pn._id"""
+        else:
+            sender_selection, chat_selection, jid_map_join = "jid.raw_string", "chat_jid.raw_string", ""
+
         c.execute(f"""
             SELECT
                 message_add_on.parent_message_row_id,
                 message_add_on_reaction.reaction,
                 message_add_on.from_me,
-                jid.raw_string as sender_jid_raw,
-                {sender_mapped} as sender_jid_mapped,
-                chat_jid.raw_string as chat_jid_raw,
-                {chat_mapped} as chat_jid_mapped,
+                {sender_selection} as sender_jid_raw,
+                {chat_selection} as chat_jid_raw,
+                jid.raw_string as sender_jid_stored,
+                chat_jid.raw_string as chat_jid_stored,
                 message_add_on_reaction.sender_timestamp
             FROM message_add_on
                 INNER JOIN message_add_on_reaction 
                     ON message_add_on._id = message_add_on_reaction.message_add_on_row_id
                 LEFT JOIN jid 
                     ON message_add_on.sender_jid_row_id = jid._id
-                {sender_phone_join}
                 LEFT JOIN chat 
                     ON message_add_on.chat_row_id = chat._id
                 LEFT JOIN jid chat_jid 
                     ON chat.jid_row_id = chat_jid._id
-                {chat_phone_join}
+                {jid_map_join}
         """)
     except sqlite3.OperationalError:
-        logging.warning(f"Could not fetch reactions (schema might be too old or incompatible)")
+        logging.warning(
+            f"Could not fetch reactions (schema might be too old or incompatible)")
         return
 
     rows = c.fetchall()
@@ -730,7 +826,7 @@ def _get_reactions(db, data):
                 chat = data[chat_id]
                 if parent_id in chat._messages:
                     message = chat._messages[parent_id]
-                    
+
                     # Determine sender name
                     sender_name = None
                     if row["from_me"]:
@@ -740,47 +836,49 @@ def _get_reactions(db, data):
                         if sender_jid in data:
                             sender_name = data[sender_jid].name
                         if not sender_name:
-                            sender_name = sender_jid.split('@')[0] if "@" in sender_jid else sender_jid
-                    
+                            sender_name = sender_jid.split(
+                                '@')[0] if "@" in sender_jid else sender_jid
+
                     if not sender_name:
                         sender_name = "Unknown"
 
                     message.reactions[sender_name] = reaction
-            # A second lookup on purpose: the block above keeps upstream's lookup for
-            # `reactions`, by the raw chat JID; reaction_details finds the chat as the
-            # message query stores it.
             _add_reaction_detail(data, row, resolver)
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
-    logging.info(f"Processed {total_row_number} reactions in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Processed {total_row_number} reactions in {convert_time_unit(total_time)}")
 
 
 def _add_reaction_detail(data, row, resolver):
     """Append one reaction row to its message's reaction_details; a withdrawn (empty) one is left out.
 
-    The chat is looked up as the message query stores it: under the phone JID
-    behind an @lid chat where jid_map has one.
+    The query gives each id twice: `sender_jid_raw` and `chat_jid_raw` are the
+    phone JID behind an @lid id where jid_map has one, which is how the message
+    query keys a chat; `sender_jid_stored` and `chat_jid_stored` are the ids as
+    the backup stores them, which keep the @lid id.
     """
     if not row["reaction"]:
         return
-    chat = data.get_chat(row["chat_jid_mapped"] or row["chat_jid_raw"])
+    chat = data.get_chat(row["chat_jid_raw"])
     message = chat.get_message(row["parent_message_row_id"]) if chat is not None else None
     if message is None:
         return
     if row["from_me"]:
         identity = NO_IDENTITY
-    elif row["sender_jid_raw"]:
-        identity = resolver.resolve(row["sender_jid_raw"], mapped_jid=row["sender_jid_mapped"])
-    elif is_one_to_one_chat(row["chat_jid_raw"]):
+    elif row["sender_jid_stored"]:
+        identity = resolver.resolve(row["sender_jid_stored"], mapped_jid=row["sender_jid_raw"])
+    elif is_one_to_one_chat(row["chat_jid_stored"]):
         # Android leaves sender_jid_row_id at 0 in a one-to-one chat, as on message
         # rows. Besides the owner, the only person in the chat is the one its JID names.
-        identity = resolver.resolve(row["chat_jid_raw"], mapped_jid=row["chat_jid_mapped"])
+        identity = resolver.resolve(row["chat_jid_stored"], mapped_jid=row["chat_jid_raw"])
     else:
         identity = NO_IDENTITY
     message.reaction_details.append(reaction_entry(row["reaction"], row["from_me"], identity, row["sender_timestamp"]))
 
 
-def media(db, data, media_folder, filter_date, filter_chat, filter_empty, separate_media=True, fix_dot_files=False):
+def media(db, data, media_folder, filter_date, filter_chat, filter_empty, separate_media=True, fix_dot_files=False,
+          embed_exif=False, rename_media=False, timezone_offset=0):
     """
     Process WhatsApp media files from the database.
 
@@ -792,34 +890,53 @@ def media(db, data, media_folder, filter_date, filter_chat, filter_empty, separa
         filter_chat: Chat filter conditions
         filter_empty: Filter for empty chats
         separate_media: Whether to separate media files by chat
+        fix_dot_files: Whether to fix media files with leading dot in the name
+        embed_exif: Whether to embed EXIF timestamp in media files
+        rename_media: Whether to rename media files with timestamp prefix
+        timezone_offset: Hours offset from UTC for timestamp formatting
     """
     c = db.cursor()
-    total_row_number = _get_media_count(c, filter_empty, filter_date, filter_chat)
+    total_row_number = _get_media_count(
+        c, filter_empty, filter_date, filter_chat)
     try:
-        content_cursor = _get_media_cursor_legacy(c, filter_empty, filter_date, filter_chat)
+        content_cursor = _get_media_cursor_legacy(
+            c, filter_empty, filter_date, filter_chat)
     except sqlite3.OperationalError as e:
-        logging.debug(f'Got sql error "{e}" in _get_media_cursor_legacy trying fallback.\n')
-        content_cursor = _get_media_cursor_new(c, filter_empty, filter_date, filter_chat)
+        logging.debug(
+            f'Got sql error "{e}" in _get_media_cursor_legacy trying fallback.\n')
+        content_cursor = _get_media_cursor_new(
+            c, filter_empty, filter_date, filter_chat)
 
-    content = content_cursor.fetchone()
     mime = MimeTypes()
 
     # Ensure thumbnails directory exists
     Path(f"{media_folder}/thumbnails").mkdir(parents=True, exist_ok=True)
 
+    norm_base = f"{media_folder.replace(os.sep, '/').rstrip('/')}/"
+    html_media_base = f"file:///{norm_base.lstrip('/')}" if os.path.isabs(norm_base) else norm_base
+    for chat in data._chats.values():
+        if chat.media_base == "":
+            chat.media_base = html_media_base
+
+    resolved_media_folder = os.path.realpath(media_folder)
+
     with tqdm(total=total_row_number, desc="Processing media", unit="media", leave=False) as pbar:
         while (content := _fetch_row_safely(content_cursor)) is not None:
-            _process_single_media(data, content, media_folder, mime, separate_media, fix_dot_files)
+            _process_single_media(data, content, resolved_media_folder, mime, separate_media, fix_dot_files,
+                                  embed_exif, rename_media, timezone_offset)
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
-    logging.info(f"Processed {total_row_number} media in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Processed {total_row_number} media in {convert_time_unit(total_time)}")
+
 
 # Helper functions for media processing
 
 def _get_media_count(cursor, filter_empty, filter_date, filter_chat):
     """Get the total number of media files to process."""
     try:
-        empty_filter = get_cond_for_empty(filter_empty, "key_remote_jid", "messages.needs_push")
+        empty_filter = get_cond_for_empty(
+            filter_empty, "key_remote_jid", "messages.needs_push")
         date_filter = f'AND messages.timestamp {filter_date}' if filter_date is not None else ''
         include_filter = get_chat_condition(
             filter_chat[0], True, ["messages.key_remote_jid", "remote_resource"], "jid", "android")
@@ -840,8 +957,10 @@ def _get_media_count(cursor, filter_empty, filter_date, filter_chat):
                         {include_filter}
                         {exclude_filter}""")
     except sqlite3.OperationalError as e:
-        logging.debug(f'Got sql error "{e}" in _get_media_count trying fallback.\n')
-        empty_filter = get_cond_for_empty(filter_empty, "jid.raw_string", "broadcast")
+        logging.debug(
+            f'Got sql error "{e}" in _get_media_count trying fallback.\n')
+        empty_filter = get_cond_for_empty(
+            filter_empty, "jid.raw_string", "broadcast")
         date_filter = f'AND message.timestamp {filter_date}' if filter_date is not None else ''
         include_filter = get_chat_condition(
             filter_chat[0], True, ["key_remote_jid", "group_sender_jid"], "jid", "android")
@@ -878,7 +997,8 @@ def _get_media_count(cursor, filter_empty, filter_date, filter_chat):
 
 def _get_media_cursor_legacy(cursor, filter_empty, filter_date, filter_chat):
     """Get cursor for legacy media database schema."""
-    empty_filter = get_cond_for_empty(filter_empty, "messages.key_remote_jid", "messages.needs_push")
+    empty_filter = get_cond_for_empty(
+        filter_empty, "messages.key_remote_jid", "messages.needs_push")
     date_filter = f'AND messages.timestamp {filter_date}' if filter_date is not None else ''
     include_filter = get_chat_condition(
         filter_chat[0], True, ["messages.key_remote_jid", "remote_resource"], "jid", "android")
@@ -913,7 +1033,8 @@ def _get_media_cursor_legacy(cursor, filter_empty, filter_date, filter_chat):
 
 def _get_media_cursor_new(cursor, filter_empty, filter_date, filter_chat):
     """Get cursor for new media database schema."""
-    empty_filter = get_cond_for_empty(filter_empty, "key_remote_jid", "broadcast")
+    empty_filter = get_cond_for_empty(
+        filter_empty, "key_remote_jid", "broadcast")
     date_filter = f'AND message.timestamp {filter_date}' if filter_date is not None else ''
     include_filter = get_chat_condition(
         filter_chat[0], True, ["key_remote_jid", "group_sender_jid"], "jid", "android")
@@ -957,14 +1078,30 @@ def _get_media_cursor_new(cursor, filter_empty, filter_date, filter_chat):
     return cursor
 
 
-def _process_single_media(data, content, media_folder, mime, separate_media, fix_dot_files=False):
+def _process_single_media(data, content, media_folder, mime, separate_media, fix_dot_files=False,
+                          embed_exif=False, rename_media=False, timezone_offset=0):
     """Process a single media file."""
-    file_path = f"{media_folder}/{content['file_path']}"
+    file_path = sanitize_path_join(media_folder, content['file_path'])
     current_chat = data.get_chat(content["key_remote_jid"])
     message = current_chat.get_message(content["message_row_id"])
+    # Copy the text data to caption if it is missing. This is done for
+    # messages that have no caption, are not meta messages, and have
+    # text data in message.data (2 = Audio, 9 = Documents, whose text data is
+    # the document title, 20 = Stickers).
+    if (
+        message.caption is None
+        and not message.meta
+        and message.data
+        and message.message_type not in (2, 9, 20)
+    ):
+        message.caption = str(message.data).replace(" <br>", "\n")
+        logging.warning(
+            f"The caption hit the fallback for message {message.key_id} in chat {current_chat.name}. "
+            f"Please report the message type ({message.message_type}) to the developers."
+        )
     message.media = True
 
-    if os.path.isfile(file_path):
+    if file_path is not None and os.path.isfile(file_path):
         # Set mime type
         if content["mime_type"] is None:
             guess = mime.guess_type(file_path)[0]
@@ -974,7 +1111,7 @@ def _process_single_media(data, content, media_folder, mime, separate_media, fix
                 message.mime = "application/octet-stream"
         else:
             message.mime = content["mime_type"]
-        
+
         if fix_dot_files and file_path.endswith("."):
             extension = mime.guess_extension(message.mime)
             if message.mime == "application/octet-stream" or not extension:
@@ -989,18 +1126,36 @@ def _process_single_media(data, content, media_folder, mime, separate_media, fix
         if separate_media:
             chat_display_name = safe_name(current_chat.name or message.sender
                                           or content["key_remote_jid"].split('@')[0])
-            current_filename = file_path.split("/")[-1]
-            new_folder = os.path.join(media_folder, "separated", chat_display_name)
+            current_filename = os.path.basename(file_path)
+            new_folder = os.path.join(
+                media_folder, "separated", chat_display_name)
             Path(new_folder).mkdir(parents=True, exist_ok=True)
             new_path = os.path.join(new_folder, current_filename)
-            shutil.copy2(file_path, new_path)
-            message.data = new_path
+            # Use timestamp processing if enabled
+            if embed_exif or rename_media:
+                final_path = process_media_with_timestamp(
+                    file_path, new_path, message.timestamp,
+                    timezone_offset, embed_exif, rename_media
+                )
+            else:
+                final_path = new_path
+                shutil.copy2(file_path, final_path)
+        elif embed_exif or rename_media:
+            # Handle in-place processing when not separating
+            # Create a copy with timestamp processing in the same folder
+            final_path = process_media_with_timestamp(
+                file_path, file_path, message.timestamp,
+                timezone_offset, embed_exif, rename_media
+            )
         else:
-            message.data = file_path
+            final_path = file_path
+        message.data = _to_html_media_path(final_path, media_folder)
     else:
-        message.data = "The media is missing"
+        message.data = "The media has not been downloaded" if file_path is None else "The media is missing"
         message.mime = "media"
         message.meta = True
+    # "media" above marks a missing file for rendering; keep the recorded type for JSON consumers
+    message.original_mime = content["mime_type"]
 
     # Handle thumbnail
     if content["thumbnail"] is not None:
@@ -1008,17 +1163,22 @@ def _process_single_media(data, content, media_folder, mime, separate_media, fix
         if not os.path.isfile(thumb_path):
             with open(thumb_path, "wb") as f:
                 f.write(content["thumbnail"])
-        message.thumb = thumb_path
+        message.thumb = _to_html_media_path(thumb_path, media_folder)
 
 
 def vcard(db, data, media_folder, filter_date, filter_chat, filter_empty):
     """Process vCard data from WhatsApp database and save to files."""
     c = db.cursor()
     try:
-        rows = _execute_vcard_query_modern(c, filter_date, filter_chat, filter_empty)
+        rows = _execute_vcard_query_modern(
+            c, filter_date, filter_chat, filter_empty,
+            data.get_system("jid_map_exists"))
     except sqlite3.OperationalError as e:
-        logging.debug(f'Got sql error "{e}" in _execute_vcard_query_modern trying fallback.\n')
-        rows = _execute_vcard_query_legacy(c, filter_date, filter_chat, filter_empty)
+        logging.debug(
+            f'Got sql error "{e}" in _execute_vcard_query_modern trying fallback.\n')
+        rows = _execute_vcard_query_legacy(
+            c, filter_date, filter_chat, filter_empty,
+            data.get_system("jid_map_exists"))
 
     total_row_number = len(rows)
 
@@ -1028,44 +1188,67 @@ def vcard(db, data, media_folder, filter_date, filter_chat, filter_empty):
 
     with tqdm(total=total_row_number, desc="Processing vCards", unit="vcard", leave=False) as pbar:
         for row in rows:
-            _process_vcard_row(row, path, data)
+            _process_vcard_row(row, path, data, media_folder)
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
-    logging.info(f"Processed {total_row_number} vCards in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Processed {total_row_number} vCards in {convert_time_unit(total_time)}")
 
-def _execute_vcard_query_modern(c, filter_date, filter_chat, filter_empty):
-    """Execute vCard query for modern WhatsApp database schema."""
+
+def _determine_vcard_table(cursor, modern):
+    """Determine the vCard table name based on the schema version."""
+    cursor.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name IN ('message_vcard', 'messages_vcards')"
+    )
+    existing = {row[0] for row in cursor.fetchall()}
+
+    if not existing:
+        raise ValueError("No vCard table found in the database.")
+    if len(existing) == 1:
+        return next(iter(existing))
+
+    preferred = "message_vcard" if modern else "messages_vcards"
+    fallback = "messages_vcards" if modern else "message_vcard"
+
+    cursor.execute(f"SELECT COUNT(*) FROM {preferred}")
+    if cursor.fetchone()[0] > 0:
+        return preferred
+
+    return fallback
+
+
+def _execute_vcard_query_legacy(c, filter_date, filter_chat, filter_empty, jid_map_exists=False):
+    """Execute vCard query for legacy WhatsApp database schema."""
 
     # Build the filter conditions
     date_filter = f'AND messages.timestamp {filter_date}' if filter_date is not None else ''
-    empty_filter = get_cond_for_empty(filter_empty, "key_remote_jid", "messages.needs_push")
+    empty_filter = get_cond_for_empty(
+        filter_empty, "key_remote_jid", "messages.needs_push")
     include_filter = get_chat_condition(
         filter_chat[0], True, ["key_remote_jid", "group_sender_jid"], "jid", "android")
     exclude_filter = get_chat_condition(
         filter_chat[1], False, ["key_remote_jid", "group_sender_jid"], "jid", "android")
 
+    remote_jid_selection, group_sender_selection = get_jid_map_selection(jid_map_exists)
+    vcard_table = _determine_vcard_table(c, modern=False)
     query = f"""SELECT message_row_id,
-                    COALESCE(lid_global.raw_string, jid.raw_string) as key_remote_jid,
+                    {remote_jid_selection} as key_remote_jid,
                     vcard,
                     messages.media_name,
-                    COALESCE(lid_group.raw_string, jid_group.raw_string) as group_sender_jid
-                FROM messages_vcards
+                    {group_sender_selection} as group_sender_jid
+                FROM {vcard_table}
                     INNER JOIN messages
-                        ON messages_vcards.message_row_id = messages._id
+                        ON {vcard_table}.message_row_id = messages._id
                     INNER JOIN jid
                         ON messages.key_remote_jid = jid.raw_string
                     LEFT JOIN chat
                         ON chat.jid_row_id = jid._id
+                    INNER JOIN jid jid_global
+                        ON jid_global._id = chat.jid_row_id
                     LEFT JOIN jid jid_group
-                        ON jid_group._id = message.sender_jid_row_id
-                    LEFT JOIN jid_map as jid_map_global
-                        ON chat.jid_row_id = jid_map_global.lid_row_id
-                    LEFT JOIN jid lid_global
-                        ON jid_map_global.jid_row_id = lid_global._id
-                    LEFT JOIN jid_map as jid_map_group
-                        ON message.sender_jid_row_id = jid_map_group.lid_row_id
-                    LEFT JOIN jid lid_group
-                        ON jid_map_group.jid_row_id = lid_group._id
+                        ON jid_group._id = messages.remote_resource
+                    {get_jid_map_join(jid_map_exists)}
              WHERE 1=1
                 {empty_filter}
                 {date_filter}
@@ -1076,8 +1259,12 @@ def _execute_vcard_query_modern(c, filter_date, filter_chat, filter_empty):
     return c.fetchall()
 
 
-def _execute_vcard_query_legacy(c, filter_date, filter_chat, filter_empty):
-    """Execute vCard query for legacy WhatsApp database schema."""
+def _execute_vcard_query_modern(c, filter_date, filter_chat, filter_empty, jid_map_exists=False):
+    """Execute vCard query for modern WhatsApp database schema."""
+
+    c.execute("SELECT 1 FROM message WHERE chat_row_id != -1 LIMIT 1")
+    if c.fetchone() is None:
+        raise sqlite3.OperationalError("message table is empty")
 
     # Build the filter conditions
     chat_filter_include = get_chat_condition(
@@ -1085,21 +1272,28 @@ def _execute_vcard_query_legacy(c, filter_date, filter_chat, filter_empty):
     chat_filter_exclude = get_chat_condition(
         filter_chat[1], False, ["key_remote_jid", "jid_group.raw_string"], "jid", "android")
     date_filter = f'AND message.timestamp {filter_date}' if filter_date is not None else ''
-    empty_filter = get_cond_for_empty(filter_empty, "key_remote_jid", "broadcast")
+    empty_filter = get_cond_for_empty(
+        filter_empty, "key_remote_jid", "broadcast")
 
+    remote_jid_selection, group_sender_selection = get_jid_map_selection(jid_map_exists)
+    vcard_table = _determine_vcard_table(c, modern=True)
     query = f"""SELECT message_row_id,
-                jid.raw_string as key_remote_jid,
+                {remote_jid_selection} as key_remote_jid,
                 vcard,
-                message.text_data as media_name
-             FROM message_vcard
+                message.text_data as media_name,
+                {group_sender_selection} as group_sender_jid
+             FROM {vcard_table}
                 INNER JOIN message
-                    ON message_vcard.message_row_id = message._id
+                    ON {vcard_table}.message_row_id = message._id
                 LEFT JOIN chat
                     ON chat._id = message.chat_row_id
                 INNER JOIN jid
                     ON jid._id = chat.jid_row_id
+                INNER JOIN jid jid_global
+                    ON jid_global._id = chat.jid_row_id
                 LEFT JOIN jid jid_group
                     ON jid_group._id = message.sender_jid_row_id
+                {get_jid_map_join(jid_map_exists)}
             WHERE 1=1
                 {empty_filter}
                 {date_filter}
@@ -1110,23 +1304,57 @@ def _execute_vcard_query_legacy(c, filter_date, filter_chat, filter_empty):
     return c.fetchall()
 
 
-def _process_vcard_row(row, path, data):
-    """Process a single vCard row and save to file."""
+def _get_vcard_file_path(path: str, file_name: str, vcard: bytes):
+    """Return a path for this vCard that no different vCard already uses.
+
+    vCard files are named after the contact's display name, so two different
+    cards called e.g. "Alice" would otherwise share one file. An identical
+    card reuses its existing file.
+    """
+    candidate = os.path.join(path, f"{file_name}.vcf")
+    counter = 1
+    while os.path.isfile(candidate):
+        # Compare bytes: vCards use CRLF, which text mode would translate
+        with open(candidate, "rb") as f:
+            if f.read() == vcard:
+                break
+        candidate = os.path.join(path, f"{file_name}_{counter}.vcf")
+        counter += 1
+    return candidate
+
+
+def _process_vcard_row(row, path, data, media_folder):
+    """Process a single vCard row and save to file.
+
+    The link is relative to media_folder, the pages' <base href>.
+    """
     media_name = row["media_name"] if row["media_name"] is not None else "Undefined vCard File"
     file_name = "".join(x for x in media_name if x.isalnum())
     file_name = file_name.encode('utf-8')[:230].decode('utf-8', 'ignore')
-    file_path = os.path.join(path, f"{file_name}.vcf")
+    vcard_content = row["vcard"].encode('utf-8')
+    file_path = _get_vcard_file_path(path, file_name, vcard_content)
 
     if not os.path.isfile(file_path):
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(row["vcard"])
+        with open(file_path, "wb") as f:
+            f.write(vcard_content)
 
-    message = data.get_chat(row["key_remote_jid"]).get_message(row["message_row_id"])
-    message.data = "This media include the following vCard file(s):<br>" \
-        f'<a href="{htmle(file_path)}">{htmle(media_name)}</a>'
+    chat = data.get_chat(row["key_remote_jid"])
+    message = chat.get_message(row["message_row_id"]) if chat is not None else None
+    if message is None:
+        logging.warning(
+            f"vCard skipped, message {row['message_row_id']} in chat {row['key_remote_jid']} not found")
+        return
+    link = Markup(f'<a href="{escape(_to_html_media_path(file_path, media_folder))}">{escape(media_name)}</a>')
+    if message.mime == "text/x-vcard" and message.data:
+        # A message can carry several vCards; list them all
+        message.data = message.data + Markup("<br>") + link
+    else:
+        message.data = (
+            Markup("This media include the following vCard file(s):<br>")
+            + link
+        )
     message.mime = "text/x-vcard"
     message.meta = True
-    message.safe = True
 
 
 def calls(db, data, timezone_offset, filter_chat):
@@ -1134,14 +1362,27 @@ def calls(db, data, timezone_offset, filter_chat):
     c = db.cursor()
 
     # Check if there are any calls that match the filter
-    total_row_number = _get_calls_count(c, filter_chat)
+    # The order matters here, modern query should be attempted first,
+    # if it fails, we can be pretty sure that legacy one will work,
+    # but not the other way around. This is because legacy query is
+    # more simple and less likely to have issues with missing tables/columns.
+    try:
+        total_row_number = _get_calls_count_modern(c, filter_chat)
+    except sqlite3.OperationalError as e:
+        total_row_number = _get_calls_count_legacy(c, filter_chat)
     if total_row_number == 0:
         return
 
-    logging.info(f"Processing calls...({total_row_number})", extra={"clear": True})
+    logging.info(f"Processing calls...({total_row_number})", extra={
+                 "clear": True})
 
     # Fetch call data
-    calls_data = _fetch_calls_data(c, filter_chat)
+    # Again, we try modern query first and fallback to legacy if it fails,
+    # for the same reasons as above.
+    try:
+        calls_data = _fetch_calls_data_modern(c, filter_chat)
+    except sqlite3.OperationalError as e:
+        calls_data = _fetch_calls_data_legacy(c, filter_chat)
 
     # Create a chat store for all calls
     chat = ChatStore(Device.ANDROID, "WhatsApp Calls")
@@ -1155,14 +1396,41 @@ def calls(db, data, timezone_offset, filter_chat):
 
     # Add the calls chat to the data
     data.add_chat("000000000000000", chat)
-    logging.info(f"Processed {total_row_number} calls in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Processed {total_row_number} calls in {convert_time_unit(total_time)}")
 
-def _get_calls_count(c, filter_chat):
+
+def _get_calls_count_legacy(c, filter_chat):
     """Get the count of call records that match the filter."""
 
     # Build the filter conditions
-    include_filter = get_chat_condition(filter_chat[0], True, ["key_remote_jid"])
-    exclude_filter = get_chat_condition(filter_chat[1], False, ["key_remote_jid"])
+    include_filter = get_chat_condition(
+        filter_chat[0], True, ["key_remote_jid"])
+    exclude_filter = get_chat_condition(
+        filter_chat[1], False, ["key_remote_jid"])
+
+    query = f"""SELECT count(),
+                jid.raw_string as key_remote_jid
+            FROM call_log
+                INNER JOIN jid
+                    ON call_log.jid_row_id = jid._id
+                LEFT JOIN chat
+                    ON call_log.jid_row_id = chat.jid_row_id
+            WHERE 1=1
+                {include_filter}
+                {exclude_filter}"""
+    c.execute(query)
+    return c.fetchone()[0]
+
+
+def _get_calls_count_modern(c, filter_chat):
+    """Get the count of call records that match the filter."""
+
+    # Build the filter conditions
+    include_filter = get_chat_condition(
+        filter_chat[0], True, ["key_remote_jid"])
+    exclude_filter = get_chat_condition(
+        filter_chat[1], False, ["key_remote_jid"])
 
     query = f"""SELECT count(),
                 COALESCE(lid_global.raw_string, jid.raw_string) as key_remote_jid
@@ -1182,12 +1450,45 @@ def _get_calls_count(c, filter_chat):
     return c.fetchone()[0]
 
 
-def _fetch_calls_data(c, filter_chat):
+def _fetch_calls_data_legacy(c, filter_chat):
     """Fetch call data from the database."""
 
     # Build the filter conditions
-    include_filter = get_chat_condition(filter_chat[0], True, ["key_remote_jid"])
-    exclude_filter = get_chat_condition(filter_chat[1], False, ["key_remote_jid"])
+    include_filter = get_chat_condition(
+        filter_chat[0], True, ["key_remote_jid"])
+    exclude_filter = get_chat_condition(
+        filter_chat[1], False, ["key_remote_jid"])
+
+    query = f"""SELECT call_log._id,
+                    jid.raw_string as key_remote_jid,
+                    from_me,
+                    call_id,
+                    timestamp,
+                    video_call,
+                    duration,
+                    call_result,
+                    bytes_transferred,
+                    chat.subject as chat_subject
+            FROM call_log
+                INNER JOIN jid
+                    ON call_log.jid_row_id = jid._id
+                LEFT JOIN chat
+                    ON call_log.jid_row_id = chat.jid_row_id
+            WHERE 1=1
+                {include_filter}
+                {exclude_filter}"""
+    c.execute(query)
+    return c
+
+
+def _fetch_calls_data_modern(c, filter_chat):
+    """Fetch call data from the database."""
+
+    # Build the filter conditions
+    include_filter = get_chat_condition(
+        filter_chat[0], True, ["key_remote_jid"])
+    exclude_filter = get_chat_condition(
+        filter_chat[1], False, ["key_remote_jid"])
 
     query = f"""SELECT call_log._id,
                     COALESCE(lid_global.raw_string, jid.raw_string) as key_remote_jid,
@@ -1224,13 +1525,13 @@ def _process_call_record(content, chat, data, timezone_offset):
         key_id=content["call_id"],
         timezone_offset=timezone_offset,
         received_timestamp=None,  # TODO: Add timestamp
-        read_timestamp=None,  # TODO: Add timestamp
-        full_key_id=content["call_id"]
+        read_timestamp=None  # TODO: Add timestamp
     )
 
     # Get caller/callee name
     _jid = content["key_remote_jid"]
-    name = data.get_chat(_jid).name if _jid in data else content["chat_subject"] or None
+    name = data.get_chat(
+        _jid).name if _jid in data else content["chat_subject"] or None
     if _jid is not None and "@" in _jid:
         fallback = _jid.split('@')[0]
     else:
@@ -1274,17 +1575,24 @@ def _construct_call_description(content, call):
     return description
 
 
+def polls(db, data, date_filter, chat_filter, empty_filter):
+    """Placeholder for future polls processing implementation."""
+    return
+
 # TODO: Marked for enhancement on multi-threaded processing
+
+
 def create_html(
     data,
     output_folder,
     template=None,
     embedded=False,
-    offline_static=False,
+    offline_static: str | None = None,
     maximum_size=None,
     no_avatar=False,
     experimental=False,
-    headline=None
+    headline=None,
+    embed_css=False,
 ):
     """Generate HTML chat files from data."""
     template = setup_template(template, no_avatar, experimental)
@@ -1296,6 +1604,8 @@ def create_html(
         os.mkdir(output_folder)
 
     w3css = get_status_location(output_folder, offline_static)
+    tailwindcss = get_tailwind_location(output_folder, offline_static, embed_css)
+    used_file_names = set()
 
     with tqdm(total=total_row_number, desc="Generating HTML", unit="file", leave=False) as pbar:
         for contact in data:
@@ -1305,6 +1615,8 @@ def create_html(
                 continue
 
             safe_file_name, name = get_file_name(contact, current_chat)
+            safe_file_name = _get_unique_html_name(
+                safe_file_name, used_file_names)
 
             if maximum_size is not None:
                 _generate_paginated_chat(
@@ -1315,6 +1627,8 @@ def create_html(
                     output_folder,
                     template,
                     w3css,
+                    tailwindcss,
+                    embed_css,
                     maximum_size,
                     headline
                 )
@@ -1327,14 +1641,44 @@ def create_html(
                     output_folder,
                     template,
                     w3css,
+                    tailwindcss,
+                    embed_css,
                     headline
                 )
 
             pbar.update(1)
         total_time = pbar.format_dict['elapsed']
-    logging.info(f"Generated {total_row_number} chats in {convert_time_unit(total_time)}")
+    logging.info(
+        f"Generated {total_row_number} chats in {convert_time_unit(total_time)}")
 
-def _generate_single_chat(current_chat, safe_file_name, name, contact, output_folder, template, w3css, headline):
+    if maximum_size is None:
+        warn_about_large_html_files(output_folder)
+
+
+def _get_unique_html_name(file_name, used_names):
+    """Return a filename that is unique among chats in this export."""
+    name = file_name
+    counter = 1
+    while name.casefold() in used_names:
+        name = f"{file_name}_{counter}"
+        counter += 1
+
+    used_names.add(name.casefold())
+    return name
+
+
+def _generate_single_chat(
+    current_chat,
+    safe_file_name,
+    name,
+    contact,
+    output_folder,
+    template,
+    w3css,
+    tailwindcss,
+    embed_css,
+    headline,
+):
     """Generate a single HTML file for a chat."""
     output_file_name = f"{output_folder}/{safe_file_name}.html"
     rendering(
@@ -1344,13 +1688,27 @@ def _generate_single_chat(current_chat, safe_file_name, name, contact, output_fo
         current_chat.values(),
         contact,
         w3css,
+        tailwindcss,
+        embed_css,
         current_chat,
         headline,
         False
     )
 
 
-def _generate_paginated_chat(current_chat, safe_file_name, name, contact, output_folder, template, w3css, maximum_size, headline):
+def _generate_paginated_chat(
+    current_chat,
+    safe_file_name,
+    name,
+    contact,
+    output_folder,
+    template,
+    w3css,
+    tailwindcss,
+    embed_css,
+    maximum_size,
+    headline,
+):
     """Generate multiple HTML files for a chat when pagination is required."""
     current_size = 0
     current_page = 1
@@ -1362,6 +1720,27 @@ def _generate_paginated_chat(current_chat, safe_file_name, name, contact, output
 
     last_msg = current_chat.get_last_message().key_id
 
+    def render_page(page, messages, is_last):
+        """Write one page; a chat that fits on one page keeps its plain file name."""
+        if is_last and page == 1:
+            output_file_name = f"{output_folder}/{safe_file_name}.html"
+        else:
+            output_file_name = f"{output_folder}/{safe_file_name}-{page}.html"
+        rendering(
+            output_file_name,
+            template,
+            name,
+            messages,
+            contact,
+            w3css,
+            tailwindcss,
+            embed_css,
+            current_chat,
+            headline,
+            next=False if is_last else f"{safe_file_name}-{page + 1}.html",
+            previous=f"{safe_file_name}-{page - 1}.html" if page > 1 else False
+        )
+
     for message in current_chat.values():
         # Calculate message size
         if message.data is not None and not message.meta and not message.media:
@@ -1371,47 +1750,21 @@ def _generate_paginated_chat(current_chat, safe_file_name, name, contact, output
 
         if current_size > maximum_size:
             # Create a new page
-            output_file_name = f"{output_folder}/{safe_file_name}-{current_page}.html"
-            rendering(
-                output_file_name,
-                template,
-                name,
-                render_box,
-                contact,
-                w3css,
-                current_chat,
-                headline,
-                next=f"{safe_file_name}-{current_page + 1}.html",
-                previous=f"{safe_file_name}-{current_page - 1}.html" if current_page > 1 else False
-            )
+            render_page(current_page, render_box, is_last=False)
             render_box = [message]
             current_size = 0
             current_page += 1
         else:
             render_box.append(message)
-            if message.key_id == last_msg:
-                # Last message, create final page
-                if current_page == 1:
-                    output_file_name = f"{output_folder}/{safe_file_name}.html"
-                else:
-                    output_file_name = f"{output_folder}/{safe_file_name}-{current_page}.html"
-                rendering(
-                    output_file_name,
-                    template,
-                    name,
-                    render_box,
-                    contact,
-                    w3css,
-                    current_chat,
-                    headline,
-                    False,
-                    previous=f"{safe_file_name}-{current_page - 1}.html"
-                )
+        if message.key_id == last_msg:
+            # Last message, create final page (also when it started a new page)
+            render_page(current_page, render_box, is_last=True)
 
 
 def create_txt(data, output):
     """Generate text files from chat data."""
     os.makedirs(output, exist_ok=True)
+    used_names = set()
 
     for jik, chat in data.items():
         if len(chat) == 0:
@@ -1423,7 +1776,8 @@ def create_txt(data, output):
         else:
             contact = jik.replace('+', '')
 
-        output_file = os.path.join(output, f"{contact}.txt")
+        file_name = _get_unique_txt_name(_safe_txt_name(contact, jik), jik, used_names)
+        output_file = sanitize_path_join(os.path.realpath(output), f"{file_name}.txt")
 
         with open(output_file, "w", encoding="utf8") as f:
             for message in chat.values():
@@ -1436,9 +1790,49 @@ def create_txt(data, output):
                 f.write(f"{formatted_message}\n")
 
 
+_TXT_FORBIDDEN = set('\\/:*?"<>|')
+_TXT_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+_CLEAN_TABLE = str.maketrans("", "", "".join(_TXT_FORBIDDEN) + "".join(map(chr, range(32))))
+
+
+def _safe_txt_name(name, jik):
+    """Return a file name that every common file system accepts, keeping the chat name readable.
+
+    Characters Windows does not allow in file names (\\ / : * ? " < > | and control characters) are
+    removed, as are the spaces and dots at the end, which Windows drops silently. A device name such
+    as CON gets an underscore, and an empty result falls back to the chat's JID.
+    """
+    clean = (
+        name.translate(_CLEAN_TABLE).strip().rstrip(" .")
+        or jik.translate(_CLEAN_TABLE).strip().rstrip(" .")
+    )
+
+    if clean.split(".")[0].strip().upper() in _TXT_RESERVED:
+        return f"{clean}_"
+
+    return clean
+
+
+def _get_unique_txt_name(contact, jik, used_names):
+    """Return a text file name that is not used by another chat."""
+    name = contact
+    if name.casefold() in used_names:
+        clean_jid = ''.join(char for char in jik if char not in r'\/:*?"<>|')
+        name = f"{contact}-{clean_jid}"
+
+    base_name = name
+    counter = 2
+    while name.casefold() in used_names:
+        name = f"{base_name}-{counter}"
+        counter += 1
+
+    used_names.add(name.casefold())
+    return name
+
+
 def _format_message_for_txt(message, contact):
     """Format a message for text output."""
-    date = datetime.fromtimestamp(message.timestamp).date()
+    date = _date_from_timestamp(message.timestamp)
 
     # Determine the sender name
     if message.from_me:
@@ -1446,23 +1840,27 @@ def _format_message_for_txt(message, contact):
     else:
         name = message.sender if message.sender else contact
 
-    prefix = f"[{date} {message.time}] {name}: "
+    date_prefix = f"{date} " if date is not None else ""
+    prefix = f"[{date_prefix}{message.time}] {name}: "
     prefix_length = len(prefix)
 
     # Handle different message types
     if message.media and ("/" in message.mime or message.mime == "media"):
-        if message.data == "The media is missing":
-            message_text = "<The media is missing>"
+        if message.data in ("The media is missing", "The media has not been downloaded"):
+            message_text = f"<{message.data}>"
         else:
             message_text = f"<media file in {message.data}>"
     else:
         if message.data is None:
             message_text = ""
         else:
-            message_text = message.data.replace('<br>', f'\n{" " * prefix_length}')
+            message_text = message.data.replace(
+                '<br>', f'\n{" " * prefix_length}')
 
     # Add caption if present
     if message.caption is not None:
-        message_text += "\n" + ' ' * len(prefix) + message.caption.replace('<br>', f'\n{" " * prefix_length}')
+        message_text += "\n" + ' ' * \
+            len(prefix) + message.caption.replace('<br>',
+                                                  f'\n{" " * prefix_length}')
 
     return f"{prefix}{message_text}"
